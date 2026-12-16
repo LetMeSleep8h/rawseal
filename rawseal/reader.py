@@ -52,7 +52,11 @@ _MAX_DATETIME_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
 def iter_lines(
     path: Path, state: str, *, max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
 ) -> Iterator[bytes]:
-    """Yield bounded complete lines from an hour file in any readable state."""
+    """Yield bounded, nonempty complete lines from an hour file."""
+    yield from (line for line in _iter_file_lines(path, state, max_record_bytes) if line)
+
+
+def _iter_file_lines(path: Path, state: str, max_record_bytes: int) -> Iterator[bytes]:
     validate_record_limit(max_record_bytes)
     path = Path(path)
     with open(path, "rb") as fh:
@@ -69,7 +73,7 @@ def _iter_chunks(
     rest = b""
     while chunk := fh.read(_CHUNK):
         lines, rest = split_record_chunk(rest, chunk, limit, path)
-        yield from (line for line in lines if line)
+        yield from lines
     if rest and require_newline:
         raise ValueError(f"{path}: file does not end with a newline")
 
@@ -471,10 +475,12 @@ class TailReader:
 def count_lines_bytes(
     path: Path, state: str, *, max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
 ) -> tuple[int, int]:
-    """Return ``(line_count, uncompressed_bytes)`` for an hour file in ``state``."""
+    """Count complete lines and bytes, including blank lines in open part files."""
     lines = 0
     size = 0
-    for line in iter_lines(path, state, max_record_bytes=max_record_bytes):
+    for line in _iter_file_lines(path, state, max_record_bytes):
+        if not line and state != PART:
+            continue
         lines += 1
         size += len(line) + 1
     return lines, size

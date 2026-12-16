@@ -686,3 +686,10 @@ def test_iter_lines_and_fsutil_edge_cases(tmp_path: Path) -> None:
     part = tmp_path / "00.jsonl.part"
     part.write_bytes(b'{"seq":1,"t":1}\n{"seq":2,"t":')
     assert list(iter_lines(part, PART)) == [b'{"seq":1,"t":1}']
+
+
+def test_count_open_file_includes_blank_lines_but_not_partial_tail(tmp_path: Path) -> None:
+    path = tmp_path / "00.jsonl.part"
+    path.write_bytes(b'{}\n\n{"partial":')
+    assert list(iter_lines(path, PART)) == [b"{}"]
+    assert count_lines_bytes(path, PART) == (2, 4)
