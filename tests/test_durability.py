@@ -82,7 +82,7 @@ def test_event_io_failure_is_terminal(
         if failure in ("short_then_full", "full"):
             patches.setattr(writer_module.os, "write", write)
         elif failure == "file_sync":
-            patches.setattr(writer_module.os, "fsync", sync)
+            patches.setattr(writer_module, "full_fsync", sync)
         else:
             def fail_dir(path: Path) -> None:
                 raise OSError(errno.EIO, "fixture: directory sync failed")
@@ -98,7 +98,8 @@ def test_event_io_failure_is_terminal(
             writer.flush()
         assert not (state / "flushed.json").exists()
     finally:
-        writer.close()
+        with pytest.raises(ValueError, match="not written"):
+            writer.close()
     with RawWriter(root, state, FakeClock(START + HOUR_MS)) as restarted:
         assert restarted.append("telemetry", "sensor", {"sample": 3}).seq > 1
 
@@ -120,7 +121,8 @@ def test_sequence_reservation_persists_before_issue(tmp_path: Path, monkeypatch:
             with pytest.raises(ValueError, match="failed"):
                 writer.append("telemetry", "sensor", 2)
         finally:
-            writer.close()
+            with pytest.raises(ValueError, match="not written"):
+                writer.close()
     number = allocator.next()
     assert SeqAllocator(path, 4).next() > number
 
@@ -257,7 +259,7 @@ def test_finalization_rejects_a_later_append_to_the_same_day(tmp_path: Path) -> 
     record_day(tmp_path)
     raw, state = tmp_path / "raw", tmp_path / "state"
     build_manifest(raw, tmp_path / "manifests", DAY, FakeClock(START + DAY_MS))
-    with RawWriter(raw, state, FakeClock(START + HOUR_MS)) as writer:
+    with RawWriter(raw, state, FakeClock(START + HOUR_MS), max_future_ms=None) as writer:
         with pytest.raises(FileExistsError, match="finalized"):
             writer.append("telemetry", "sensor2", "old hour")
         writer.append("telemetry", "sensor2", "new day", t=START + DAY_MS)

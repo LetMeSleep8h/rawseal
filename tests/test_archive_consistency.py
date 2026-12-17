@@ -61,7 +61,9 @@ def test_tail_resumes_after_partial_write(
 
                 patches.setattr(os, "pread", unexpected_read)
             assert tail.poll() == []
-        writer.close()
+        with pytest.raises(ValueError, match="not written"):
+            writer.close()
+        writer.close()  # already closed: no-op
 
         with RawWriter(raw, state, clock) as recovered:
             replacement = recovered.append("telemetry", "sensor", "recovered")

@@ -88,3 +88,8 @@ jobs:
           python -m venv "$WHEEL_VENV"
           "$WHEEL_VENV/bin/python" -m pip install dist/*.whl
           "$WHEEL_VENV/bin/rawseal" --version
+          "$WHEEL_VENV/bin/python" -I - <<'PY'
+          from importlib.resources import files
+
+          assert files("rawseal").joinpath("py.typed").is_file(), "wheel is missing rawseal/py.typed"
+          PY

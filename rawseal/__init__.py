@@ -57,12 +57,13 @@ from .writer import (
     RawWriter,
     RecoveredFile,
     RecoveryReport,
+    check_marker,
     read_marker,
     recover_parts,
     write_marker,
 )
 
-__version__ = "0.1.1"
+__version__ = "0.2.1"
 
 __all__ = [
     "ALL",
@@ -96,6 +97,7 @@ __all__ = [
     "TailReader",
     "__version__",
     "build_manifest",
+    "check_marker",
     "control_payload",
     "count_lines_bytes",
     "days_present",

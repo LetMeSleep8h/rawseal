@@ -41,7 +41,7 @@ from .record import (
     validate_record_limit,
 )
 from .timeutil import day_str, hour_str, is_valid_day
-from .writer import MARKER_NAME, read_marker
+from .writer import MARKER_NAME, check_marker, read_marker
 from .zst import decompressor
 
 _CHUNK = 1 << 20
@@ -53,10 +53,12 @@ def iter_lines(
     path: Path, state: str, *, max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
 ) -> Iterator[bytes]:
     """Yield bounded, nonempty complete lines from an hour file."""
-    yield from (line for line in _iter_file_lines(path, state, max_record_bytes) if line)
+    yield from _iter_file_lines(path, state, max_record_bytes)
 
 
-def _iter_file_lines(path: Path, state: str, max_record_bytes: int) -> Iterator[bytes]:
+def _iter_file_lines(
+    path: Path, state: str, max_record_bytes: int, *, include_blank: bool = False,
+) -> Iterator[bytes]:
     validate_record_limit(max_record_bytes)
     path = Path(path)
     with open(path, "rb") as fh:
@@ -64,16 +66,18 @@ def _iter_file_lines(path: Path, state: str, max_record_bytes: int) -> Iterator[
             with decompressor().stream_reader(fh, read_across_frames=True, closefd=False) as reader:
                 yield from _iter_chunks(reader, path, max_record_bytes, require_newline=True)
         else:
-            yield from _iter_chunks(fh, path, max_record_bytes, require_newline=state == CLOSED)
+            yield from _iter_chunks(
+                fh, path, max_record_bytes, require_newline=state == CLOSED, include_blank=include_blank,
+            )
 
 
 def _iter_chunks(
-    fh: BinaryIO, path: Path, limit: int, *, require_newline: bool,
+    fh: BinaryIO, path: Path, limit: int, *, require_newline: bool, include_blank: bool = False,
 ) -> Iterator[bytes]:
     rest = b""
     while chunk := fh.read(_CHUNK):
         lines, rest = split_record_chunk(rest, chunk, limit, path)
-        yield from lines
+        yield from (line for line in lines if include_blank or line)
     if rest and require_newline:
         raise ValueError(f"{path}: file does not end with a newline")
 
@@ -155,9 +159,27 @@ def iter_events(
     *,
     include_all_key: bool = False,
     max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
+    state_dir: Path | None = None,
 ) -> Iterator[RawEvent]:
-    """Yield events with ``start_ms <= t < end_ms`` (unbounded if ``end_ms`` is ``None``)."""
+    """Yield events with ``start_ms <= t < end_ms`` (unbounded if ``end_ms`` is ``None``).
+
+    With ``state_dir``, lines in open ``.jsonl.part`` files are read only up to the durable
+    flush horizon in ``state_dir/flushed.json``: lines a running writer has written but not
+    yet confirmed are left out, so two reads of a live archive agree on what they share.
+    Closed and sealed files are always read in full. Without ``state_dir`` every complete
+    line is read, which is right for an archive no writer is using.
+    """
     validate_record_limit(max_record_bytes)
+    horizon: int | None = None
+    if state_dir is not None:
+        marker_path = Path(state_dir) / MARKER_NAME
+        marker, problem = check_marker(marker_path)
+        if problem is not None or not marker:
+            raise ValueError(
+                f"no usable flush marker at {marker_path} ({problem or 'missing'}); "
+                "pass state_dir=None to read open files in full"
+            )
+        horizon = marker["seq"]
     for _hk, files in files_by_hour(
         raw_dir,
         start_ms,
@@ -167,11 +189,21 @@ def iter_events(
         include_all_key=include_all_key,
     ):
         iters = [
-            iter_file(fid, path, state, max_record_bytes=max_record_bytes) for fid, path, state in files
+            _below(iter_file(fid, path, state, max_record_bytes=max_record_bytes), horizon)
+            if horizon is not None and state == PART
+            else iter_file(fid, path, state, max_record_bytes=max_record_bytes)
+            for fid, path, state in files
         ]
         for ev in heapq.merge(*iters, key=lambda event: event.seq):
             if ev.t >= start_ms and (end_ms is None or ev.t < end_ms):
                 yield ev
+
+
+def _below(events: Iterator[RawEvent], horizon: int) -> Iterator[RawEvent]:
+    for ev in events:
+        if ev.seq > horizon:
+            return
+        yield ev
 
 
 class _TailFile:
@@ -320,7 +352,12 @@ class _TailFile:
 
 
 class TailReader:
-    """Follows a rawseal archive from ``start_ms`` (inclusive) in exact global ``seq`` order."""
+    """Follows a rawseal archive from ``start_ms`` (inclusive) in exact global ``seq`` order.
+
+    A ``TailReader`` keeps open file handles and read positions and takes no locks of its
+    own: use each instance from one thread at a time. Several readers, in any threads or
+    processes, can follow the same archive side by side.
+    """
 
     def __init__(
         self,
@@ -478,9 +515,7 @@ def count_lines_bytes(
     """Count complete lines and bytes, including blank lines in open part files."""
     lines = 0
     size = 0
-    for line in _iter_file_lines(path, state, max_record_bytes):
-        if not line and state != PART:
-            continue
+    for line in _iter_file_lines(path, state, max_record_bytes, include_blank=state == PART):
         lines += 1
         size += len(line) + 1
     return lines, size

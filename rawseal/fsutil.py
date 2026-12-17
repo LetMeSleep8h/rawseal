@@ -3,26 +3,67 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import IO, Any
 
 _CHUNK = 1 << 20
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 class InstanceLocked(RuntimeError):
     """Raised when another process already holds an exclusive instance lock."""
 
 
+def full_fsync(fd: int) -> None:
+    """Flush ``fd`` to stable storage.
+
+    On macOS plain ``fsync`` only hands data to the drive, which may keep it in its own
+    cache, so ``F_FULLFSYNC`` is used there. If the file system refuses it, ``fsync`` is
+    used instead.
+    """
+    full = getattr(fcntl, "F_FULLFSYNC", None)
+    if full is not None:
+        try:
+            fcntl.fcntl(fd, full)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def open_regular(path: Path, flags: int, mode: int = 0o644) -> tuple[int, os.stat_result]:
+    """Open ``path`` without following a final symlink and require a regular file.
+
+    Returns ``(fd, fstat_result)``. A symlink or any other non-regular file raises ``OSError``.
+    """
+    try:
+        fd = os.open(path, flags | _NOFOLLOW, mode)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, f"refusing to follow a symlink: {path}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
 def fsync_dir(path: Path) -> None:
     """Flush directory metadata changes to durable storage."""
     fd = os.open(path, os.O_RDONLY)
     try:
-        os.fsync(fd)
+        full_fsync(fd)
     finally:
         os.close(fd)
 
@@ -54,7 +95,7 @@ def atomic_write_bytes(
             fh.write(data)
             fh.flush()
             os.fchmod(fh.fileno(), 0o644 if mode is None else mode)
-            os.fsync(fh.fileno())
+            full_fsync(fh.fileno())
         if exclusive:
             os.link(tmp, path)
             tmp.unlink()

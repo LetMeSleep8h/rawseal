@@ -33,12 +33,22 @@ from .manifest import (
     verify_files,
     verify_volume,
 )
-from .paths import validate_key, validate_stream
+from .paths import PART, list_files, validate_key, validate_stream
 from .reader import TailReader, iter_events
 from .record import DEFAULT_MAX_RECORD_BYTES, RecordTooLong, encode
 from .sealer import Ownership, seal_pending
 from .timeutil import day_start_ms, next_day, parse_time_ms, validate_day
-from .zst import DEFAULT_LEVEL, DEFAULT_WINDOW_LOG
+from .writer import MARKER_NAME, check_marker
+from .zst import DEFAULT_LEVEL, DEFAULT_WINDOW_LOG, MAX_WINDOW_LOG, MIN_WINDOW_LOG, check_window_log
+
+
+def _window_log_arg(text: str) -> int:
+    try:
+        return check_window_log(int(text))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"must be an integer from {MIN_WINDOW_LOG} to {MAX_WINDOW_LOG}"
+        ) from None
 
 
 def _store_dirs(args: argparse.Namespace) -> tuple[Path, Path, Path, Path]:
@@ -202,6 +212,17 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if args.baseline_days < 1:
         print("error: --baseline-days must be at least 1", file=sys.stderr)
         return 2
+    expected_low = frozenset(args.expect_low_volume or ())
+    if expected_low:
+        if args.min_volume_ratio is None:
+            print("error: --expect-low-volume needs --min-volume-ratio", file=sys.stderr)
+            return 2
+        try:
+            for day in expected_low:
+                validate_day(day)
+        except ValueError as exc:
+            print(f"error: --expect-low-volume: {exc}", file=sys.stderr)
+            return 2
 
     chain_problems: list[str] = []
     file_problems: list[str] = []
@@ -215,6 +236,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         existing_days = manifest_days(manifest_dir)
         chain_problems = verify_chain(manifest_dir)
         days = args.day if args.day else existing_days
+        volume_cache: dict[str, dict[str, int] | None] = {}
         if not days and not args.allow_empty:
             chain_problems.append(f"no manifests found in {manifest_dir}")
         elif not args.chain_only:
@@ -235,6 +257,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                             man,
                             min_ratio=args.min_volume_ratio,
                             baseline_days=args.baseline_days,
+                            days=existing_days,
+                            cache=volume_cache,
+                            expected_low_days=expected_low,
                         )
                     )
         else:
@@ -296,7 +321,7 @@ def _flush_stdout() -> bool:
 
 
 def _cmd_cat(args: argparse.Namespace) -> int:
-    _store, raw_dir, _state_dir, _manifest_dir = _store_dirs(args)
+    _store, raw_dir, state_dir, _manifest_dir = _store_dirs(args)
     if args.day and (args.start is not None or args.end is not None):
         print("error: --day cannot be combined with --start or --end", file=sys.stderr)
         return 2
@@ -313,6 +338,17 @@ def _cmd_cat(args: argparse.Namespace) -> int:
         return 2
     if args.limit is not None and args.limit <= 0:
         return 0
+    horizon_dir: Path | None = None
+    if not args.include_unflushed:
+        marker, problem = check_marker(state_dir / MARKER_NAME)
+        if problem is None and marker:
+            horizon_dir = state_dir
+        elif raw_dir.is_dir() and list_files(raw_dir, states=(PART,)):
+            print(
+                f"warning: no usable flush marker in {state_dir} ({problem or 'missing'}); "
+                "reading open .part files in full",
+                file=sys.stderr,
+            )
     for emitted, ev in enumerate(
         iter_events(
             raw_dir,
@@ -321,6 +357,7 @@ def _cmd_cat(args: argparse.Namespace) -> int:
             streams=args.stream,
             keys=args.key,
             max_record_bytes=args.max_record_bytes,
+            state_dir=horizon_dir,
         ),
         start=1,
     ):
@@ -402,9 +439,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_seal.add_argument(
         "--window-log",
-        type=int,
+        type=_window_log_arg,
         default=DEFAULT_WINDOW_LOG,
-        help=f"zstd LDM window log (default: {DEFAULT_WINDOW_LOG})",
+        help=f"zstd LDM window log, {MIN_WINDOW_LOG}-{MAX_WINDOW_LOG} (default: {DEFAULT_WINDOW_LOG})",
     )
     p_seal.add_argument("--stream", action="append", help="Restrict sealing to stream (repeatable)")
     p_seal.add_argument("--max-files", type=int, help="Maximum closed files to seal in one pass")
@@ -484,6 +521,16 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Number of earlier manifest days used as the baseline for --min-volume-ratio (default: 7)",
     )
+    p_ver.add_argument(
+        "--expect-low-volume",
+        action="append",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help=(
+            "A day known to be quiet (holiday, short trading session): --min-volume-ratio does not "
+            "compare it and leaves it out of other days' baselines; repeat for more days"
+        ),
+    )
     p_ver.add_argument("--json", action="store_true", help="Output verification result as JSON")
     p_ver.set_defaults(func=_cmd_verify)
 
@@ -500,6 +547,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat.add_argument("--stream", action="append", help="Filter to stream (repeatable)")
     p_cat.add_argument("--key", action="append", help="Filter to partition key (repeatable)")
     p_cat.add_argument("--limit", type=int, help="Stop after emitting N events")
+    p_cat.add_argument("--state-dir", help="Override state directory (default: <store>/state)")
+    p_cat.add_argument(
+        "--include-unflushed",
+        action="store_true",
+        help="Also read lines in open .part files past the flush marker (a stopped archive only)",
+    )
     p_cat.set_defaults(func=_cmd_cat)
 
     # tail

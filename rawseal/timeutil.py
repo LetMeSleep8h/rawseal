@@ -15,6 +15,8 @@ HOUR_MS = 60 * MINUTE_MS
 DAY_MS = 24 * HOUR_MS
 
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+EPOCH_MS_RE = re.compile(r"^-?[0-9]+$", re.ASCII)
+EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 
 
 def is_valid_day(day: str) -> bool:
@@ -69,47 +71,62 @@ class FakeClock(Clock):
         self.mono += ms / 1000.0
 
 
+def _datetime_from_ms(t_ms: int) -> dt.datetime:
+    """Return the UTC datetime for integer epoch milliseconds, without floats."""
+    return EPOCH + dt.timedelta(milliseconds=t_ms)
+
+
 def day_str(t_ms: int) -> str:
     """Format UTC epoch milliseconds as ``YYYY-MM-DD``."""
-    return dt.datetime.fromtimestamp(t_ms / 1000.0, tz=dt.UTC).strftime("%Y-%m-%d")
+    return _datetime_from_ms(t_ms).strftime("%Y-%m-%d")
 
 
 def hour_str(t_ms: int) -> str:
     """Format UTC epoch milliseconds as a two-digit UTC hour ``00``..``23``."""
-    return dt.datetime.fromtimestamp(t_ms / 1000.0, tz=dt.UTC).strftime("%H")
+    return _datetime_from_ms(t_ms).strftime("%H")
 
 
 def day_start_ms(day: str) -> int:
     """Return UTC epoch milliseconds for ``YYYY-MM-DD 00:00:00.000Z``."""
     validate_day(day)
     parsed = dt.datetime(int(day[0:4]), int(day[5:7]), int(day[8:10]), tzinfo=dt.UTC)
-    return int(parsed.timestamp()) * MS
+    return (parsed - EPOCH).days * DAY_MS
 
 
 def iso(t_ms: int | None) -> str:
     """Format UTC epoch milliseconds as an ISO-8601 UTC string, or ``-`` if ``None``."""
     if t_ms is None:
         return "-"
-    stamp = dt.datetime.fromtimestamp(t_ms / 1000.0, tz=dt.UTC)
+    stamp = _datetime_from_ms(t_ms)
     return stamp.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def parse_time_ms(value: str) -> int:
-    """Parse an integer millisecond timestamp, ``YYYY-MM-DD`` date, or ISO-8601 UTC timestamp."""
+    """Parse an integer millisecond timestamp, ``YYYY-MM-DD`` date, or ISO-8601 UTC timestamp.
+
+    The integer form accepts ASCII digits only, with an optional leading
+    minus, so spellings such as ``1_000``, ``+5`` and non-ASCII digits are
+    rejected instead of being silently accepted by :func:`int`.
+    """
     text = value.strip()
     if not text:
         raise ValueError("empty timestamp")
-    try:
+    if EPOCH_MS_RE.fullmatch(text):
         return int(text)
-    except ValueError:
-        pass
     if len(text) == 10 and text[4] == "-" and text[7] == "-":
         return day_start_ms(text)
     if text.endswith("Z") or text.endswith("z"):
         text = text[:-1] + "+00:00"
     parsed = dt.datetime.fromisoformat(text)
     parsed = parsed.replace(tzinfo=dt.UTC) if parsed.tzinfo is None else parsed.astimezone(dt.UTC)
-    return int(round(parsed.timestamp() * MS))
+    delta = parsed - EPOCH
+    total_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    # Round to the nearest millisecond with integer arithmetic only, so
+    # far-future timestamps keep exact millisecond precision.
+    quotient, remainder = divmod(total_us, 1000)
+    if remainder > 500 or (remainder == 500 and quotient % 2 == 1):
+        quotient += 1
+    return quotient
 
 
 def days_between(first: str, last: str) -> list[str]:

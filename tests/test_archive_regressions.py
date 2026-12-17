@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import rawseal.writer as writer_module
 from rawseal import (
     ALL,
     DAY_MS,
@@ -305,7 +306,7 @@ def test_concurrent_flush_and_rollover_preserve_order(
     clk = FakeClock(T0)
     entered_fsync = threading.Event()
     release_fsync = threading.Event()
-    orig_fsync = os.fsync
+    orig_fsync = writer_module.full_fsync
     pause_once = [True]
 
     def slow_first_fsync(fd: int) -> None:
@@ -317,7 +318,8 @@ def test_concurrent_flush_and_rollover_preserve_order(
 
     with RawWriter(raw_dir, state_dir, clock=clk, seq_block=100) as w:
         w.append("telemetry", "s1", {"n": 1})
-        monkeypatch.setattr(os, "fsync", slow_first_fsync)
+        # Patch the writer's sync helper, not os.fsync: on macOS it uses F_FULLFSYNC.
+        monkeypatch.setattr(writer_module, "full_fsync", slow_first_fsync)
 
         errors: list[BaseException] = []
 
@@ -777,6 +779,26 @@ def test_lock_files_rejects_symlinks(tmp_path: Path) -> None:
     with pytest.raises(SealError, match="symlink"):
         lock_files(fid, raw_dir, owner=None)
     assert (os.stat(victim).st_mode & 0o777) == 0o644
+
+
+# ---------------------------------------------------------------------------
+# writer refuses a symlinked hour part file and writes nothing through it
+# ---------------------------------------------------------------------------
+
+
+def test_writer_rejects_symlinked_part_file(tmp_path: Path) -> None:
+    """A symlinked .jsonl.part is refused and the symlink target is left untouched."""
+    raw_dir, state_dir = tmp_path / "raw", tmp_path / "state"
+    victim = tmp_path / "victim.jsonl"
+    victim.write_bytes(b"do not touch\n")
+    clk = FakeClock(T0)
+    with RawWriter(raw_dir, state_dir, clock=clk) as w:
+        fid = RawFileId("2026-01-15", "00", "telemetry", "s1")
+        fid.dir(raw_dir).mkdir(parents=True)
+        fid.part_path(raw_dir).symlink_to(victim)
+        with pytest.raises(OSError, match="symlink"):
+            w.append("telemetry", "s1", {"n": 1})
+    assert victim.read_bytes() == b"do not touch\n"
 
 
 # ---------------------------------------------------------------------------

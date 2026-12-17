@@ -17,12 +17,13 @@ Completeness:
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import heapq
 import json
 import statistics
 from array import array
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -728,36 +729,69 @@ def verify_volume(
     *,
     min_ratio: float,
     baseline_days: int = 7,
+    days: list[str] | None = None,
+    cache: dict[str, dict[str, int] | None] | None = None,
+    expected_low_days: Collection[str] = (),
 ) -> list[str]:
     """Flag streams whose line count for ``day`` falls below ``min_ratio`` x their recent median.
 
     The baseline is up to ``baseline_days`` final manifests strictly before ``day``. A stream seen
-    in the baseline but absent on ``day`` counts as 0 lines. With no earlier manifest, nothing is
-    compared. This catches a day that is complete (no sequence gaps) but much thinner than usual,
-    for example an upstream feed that silently returned less data.
+    in the baseline but absent on ``day`` counts as 0 lines. Baseline days on which a stream had
+    0 lines are left out of its median, so earlier outages do not hide a new one. A stream with no
+    earlier lines (for example one first seen after the baseline window) is not compared, and with
+    no earlier manifest nothing is compared. An unreadable baseline manifest is reported. This
+    catches a day that is complete (no sequence gaps) but much thinner than usual, for example an
+    upstream feed that silently returned less data.
+
+    ``days`` may pass the sorted result of ``manifest_days(manifest_dir)`` and ``cache`` a dict
+    shared across calls, so that checking many days does not re-read the same manifests.
+
+    ``expected_low_days`` lists days known in advance to be quiet, such as a holiday or a short
+    trading session. Such a day is not compared, and it is left out of every other day's
+    baseline, which then reaches further back to find ``baseline_days`` ordinary days.
     """
     validate_day(day)
     if not 0 < min_ratio <= 1:
         raise ValueError("min_ratio must be greater than 0 and at most 1")
     if baseline_days < 1:
         raise ValueError("baseline_days must be at least 1")
+    for expected in expected_low_days:
+        validate_day(expected)
+    if day in expected_low_days:
+        return []
     today = _stream_lines(manifest)
     if today is None:
         return [f"{day}: manifest has no readable per-stream line counts"]
+    all_days = manifest_days(manifest_dir) if days is None else days
+    earlier = [
+        d for d in all_days[: bisect.bisect_left(all_days, day)] if d not in expected_low_days
+    ][-baseline_days:]
+    problems: list[str] = []
     history: dict[str, list[int]] = {}
-    earlier = [d for d in manifest_days(manifest_dir) if d < day][-baseline_days:]
     for earlier_day in earlier:
-        prev = load_manifest(manifest_dir, earlier_day)
-        prev_lines = _stream_lines(prev) if prev is not None else None
+        if cache is not None and earlier_day in cache:
+            prev_lines = cache[earlier_day]
+        else:
+            prev = load_manifest(manifest_dir, earlier_day)
+            prev_lines = _stream_lines(prev) if prev is not None else None
+            if cache is not None:
+                cache[earlier_day] = prev_lines
         if prev_lines is None:
+            problems.append(
+                f"{day}: baseline manifest {earlier_day} is unreadable and was left out of the "
+                "volume baseline"
+            )
             continue
         for stream, lines in prev_lines.items():
-            history.setdefault(stream, []).append(lines)
-    problems: list[str] = []
+            history.setdefault(stream, [])
+            if lines > 0:
+                history[stream].append(lines)
     for stream in sorted(history):
+        if not history[stream]:
+            continue
         median = statistics.median(history[stream])
         lines = today.get(stream, 0)
-        if median > 0 and lines < min_ratio * median:
+        if lines < min_ratio * median:
             problems.append(
                 f"{day}: stream {stream} has {lines} lines, below {min_ratio:g} x the median "
                 f"{median:g} of the {len(history[stream])} earlier day(s)"

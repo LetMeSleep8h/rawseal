@@ -120,6 +120,11 @@ class RawFileId:
         return (self.day, self.hour)
 
 
+def raw_writer_lock_path(raw_dir: Path) -> Path:
+    """Return the lock that allows one ``RawWriter`` per raw directory, whatever its state directory."""
+    return Path(raw_dir) / ".writer.lock"
+
+
 def day_lock_path(raw_dir: Path, day: str) -> Path:
     """Return the lock shared by final publication and new hour files for this UTC day."""
     validate_day(day)

@@ -2,6 +2,10 @@
 
 Thank you for your interest in contributing to `rawseal`.
 
+## Pick a first task
+
+Start with the two currently featured issues in the [README](https://github.com/javadzareei/rawseal#start-here-two-first-contributions). Before opening a PR, check whether the issue already has a PR linked and comment to say what you plan to take on. A focused docs correction or a synthetic regression test is welcome. No real datasets, accounts, or API keys are needed.
+
 ## Development setup
 
 `rawseal` targets Python 3.11+ on POSIX systems (Linux and macOS).
@@ -32,3 +36,7 @@ python -m pytest -q
 2. Add unit and regression tests for every bug fix or new feature.
 3. Update `README.md` or `docs/DESIGN.md` when behavior, CLI flags, or file formats change.
 4. Ensure `ruff check .`, `python -m pytest -q`, and the README quickstart all pass cleanly.
+
+## Code of Conduct
+
+Everyone who takes part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

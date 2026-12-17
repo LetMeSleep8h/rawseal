@@ -30,13 +30,17 @@ Because `t` never decreases along `seq`:
 
 ### 3. Per-store locking, closed-hour immutability, and startup repair
 
-`RawWriter` acquires an exclusive non-blocking `fcntl.flock` on `state/writer.lock` before inspecting or modifying any files (and releases the lock and any opened file descriptors if initialization fails). Once `close()` is called, the writer marks itself closed and rejects any subsequent `append()`, `flush()`, `flush_async()`, or `close_all()` with `ValueError`.
+`RawWriter` acquires exclusive non-blocking `fcntl.flock` locks on `raw/.writer.lock` and `state/writer.lock` before inspecting or modifying any files (and releases the lock and any opened file descriptors if initialization fails). Once `close()` is called, the writer marks itself closed and rejects any subsequent `append()`, `flush()`, `flush_async()`, or `close_all()` with `ValueError`.
 
-Closed and sealed hours are immutable: `_HourFile` / `_file_for_id()` refuse to open `HH.jsonl.part` if `HH.jsonl` or `HH.jsonl.zst` already exists for that `(stream, key, day, hour)`, and `close_hour_file()` uses `os.link` + `os.unlink` so it never overwrites an existing `HH.jsonl`. `RawWriter.append()` validates timestamps, payload JSON serialization, and target hour availability before advancing `SeqAllocator` or `t_floor`, so a rejected event never leaks a sequence number or poisons `t_floor`.
+Closed and sealed hours are immutable: `_HourFile` / `_file_for_id()` refuse to open `HH.jsonl.part` if `HH.jsonl` or `HH.jsonl.zst` already exists for that `(stream, key, day, hour)`, and `close_hour_file()` uses `os.link` + `os.unlink` so it never overwrites an existing `HH.jsonl`. `RawWriter.append()` validates timestamps, payload JSON serialization, and target hour availability before advancing `SeqAllocator` or `t_floor`, so a rejected event never leaks a sequence number or poisons `t_floor`. An explicit `t` more than `max_future_ms` (one hour by default) ahead of the clock is also rejected before anything changes: since `t` never decreases, one far-future timestamp would otherwise pin every later event to it.
+
+After a write or sync failure the writer is unusable; `close()` still releases its handles and locks, and then raises `ValueError` because events buffered since the last good flush were not written. Leaving a `with RawWriter(...)` block on an exception does not replace that exception with this one.
+
+Data and directory syncs go through `full_fsync()`, which uses `F_FULLFSYNC` where the platform has it (macOS, where plain `fsync` can leave data in the drive's cache) and falls back to `fsync`.
 
 On startup, `recover_parts()` scans leftover `.jsonl.part` files:
 
-1. Any trailing incomplete line (bytes after the final `\n`) is truncated and `fsync`'d using backward chunk scanning (handling lines of arbitrary length and skipping trailing blank lines).
+1. Any trailing incomplete line (bytes after the final `\n`) is truncated and `fsync`'d using backward chunk scanning (handling lines of arbitrary length and skipping trailing blank lines). The file is opened with `O_NOFOLLOW`, made writable through that handle, and truncated with `ftruncate` on a second handle checked to be the same inode. Before a `.part` file is renamed, linked, or removed in step 3, its name is checked to still point at that inode.
 2. High-water `max_seq` and `max_t` are recovered from repaired `.part` files and the most recent closed/sealed days.
 3. Each `.part` file is resolved deterministically:
    - `deleted-empty`: empty after truncation -> unlinked.
@@ -49,6 +53,10 @@ On startup, `recover_parts()` scans leftover `.jsonl.part` files:
 `flush()`, `flush_async()`, `close_all()`, and `close()` serialize buffer snapshot (`_take`) and disk writes (`_write_locked`) under a single `_flush_lock` (always acquired before the short buffer `_lock`), so concurrent flushes cannot reorder events, regress `flushed.json`, or race on hour rollover.
 
 Buffered lines are written to open `.jsonl.part` descriptors with `os.write` and flushed to disk with `os.fsync`. Only after every file in the flush batch is durable (and past-hour files are moved to `.jsonl`) does the writer atomically update `state/flushed.json` (via a unique temp file + `fsync` + `os.replace` + `fsync_dir`), advancing `flushed_seq` strictly monotonically.
+
+If `flushed.json` exists but cannot be used (not JSON, not an object, or no integer `seq`), the writer recovers from the archive files as it would without a marker, logs a warning, and records the reason in `RawWriter.recovery.marker_error`.
+
+`iter_events(..., state_dir=...)` and `rawseal cat` (which uses `<store>/state` unless `--include-unflushed` is given) read open `.jsonl.part` files only up to the marker's `seq`, so they leave out lines a running writer has written but not yet confirmed. Closed and sealed files are always read in full. `cat` warns and reads open files in full when there is no usable marker.
 
 `TailReader.poll()` reads `flushed.json` **before** scanning directories. The marker includes committed byte positions for files in its UTC hour, so a live reader stops before uncommitted bytes. With older markers containing only sequence and time, the reader probes complete lines and keeps only positions and events through the recorded sequence. Each live file resumes from its last complete, durable line after a failed flush or writer restart.
 
@@ -68,9 +76,12 @@ For each closed `HH.jsonl` file:
 6. Call `lock_files()`, which opens files and parent directories with `O_NOFOLLOW` (refusing symlinks) to apply `0444` and optional `Ownership` handoff with sticky bit (`01775`) on stream, key, and day directories.
 7. Confirm `HH.jsonl.zst` still has the exact `(dev, ino, size)` from step 4 before unlinking `HH.jsonl` and calling `fsync_dir`.
 
+Compression uses a window of at most 128 MiB (`window_log` 10 to 27), and every reader refuses a frame that needs a larger window. Archives sealed by older versions with a larger custom `window_log` need `zstd -d --long=N` or `rawseal.zst.decompressor(max_window_size=...)` to read.
+
 If a crash occurs at any step, the next `seal_pending()` call repairs it:
 - Leftover `.tmp` files (both legacy `*.tmp` and unique `*.<rand>.tmp`) are removed.
 - If `.jsonl`, `.jsonl.zst`, and `.seal.json` all exist and match both content and compressed hashes, the redundant `.jsonl` is unlinked; if they differ, both are kept and an error is reported.
+- If `.seal.json` cannot be parsed or lacks its sizes and hashes while `.jsonl` is still present, the sealed copy and `.seal.json` are removed and the hour is sealed again from `.jsonl`, reported once as a repair.
 - If `.jsonl` and `.jsonl.zst` exist without `.seal.json`, the unverified `.jsonl.zst` is removed and sealing is redone from `.jsonl`.
 
 ### 6. Streaming readers (`rawseal/reader.py`)
