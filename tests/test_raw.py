@@ -40,7 +40,6 @@ from rawseal.reader import TailReader, _TailFile, count_lines_bytes, iter_events
 from rawseal.record import RawEvent, control_payload, decode, encode, seq_t
 from rawseal.sealer import (
     SealError,
-    _first_last,
     oldest_pending_age_ms,
     pending_hours,
     seal_file,
@@ -476,12 +475,12 @@ def test_tail_file_open_order_has_no_duplicate_part(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Fix 2 regression tests: sealer _first_last handles lines > 64 KiB / 1 MiB
+# Sealer metadata for lines larger than the read buffer
 # ---------------------------------------------------------------------------
 
 
-def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeClock) -> None:
-    """Fix 2: sealer._first_last and seal_file handle 2 MiB first, last, and single lines."""
+def test_sealer_handles_2mib_lines_at_file_boundaries(tmp_path: Path, clock: FakeClock) -> None:
+    """Check seal metadata for 2 MiB first, last, and single lines."""
     raw, state, man = tmp_path / "raw", tmp_path / "state", tmp_path / "manifests"
     two_mib = "Z" * (2 * 1024 * 1024)
 
@@ -497,18 +496,6 @@ def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeCloc
         e_last = w.append("large_edges", "k2", {"data": two_mib, "pos": "last"})
         w.close_all()
 
-    # Check _first_last directly on closed files before sealing.
-    f_single = RawFileId("2026-01-15", "00", "large_single", "k1").closed_path(raw)
-    first1, last1 = _first_last(f_single)
-    assert seq_t(first1) == (e_single.seq, e_single.t)
-    assert seq_t(last1) == (e_single.seq, e_single.t)
-    assert len(first1) > 2 * 1024 * 1024
-
-    f_edges = RawFileId("2026-01-15", "00", "large_edges", "k2").closed_path(raw)
-    first2, last2 = _first_last(f_edges)
-    assert seq_t(first2) == (e_first.seq, e_first.t)
-    assert seq_t(last2) == (e_last.seq, e_last.t)
-
     # Seal both files and verify metadata + manifest + round-trip read.
     rep = seal_pending(raw, level=1, window_log=20)
     assert not rep.errors and len(rep.sealed) == 2
@@ -519,12 +506,14 @@ def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeCloc
         e_single.seq,
         1,
     )
+    assert (meta_single["first_t"], meta_single["last_t"]) == (e_single.t, e_single.t)
     meta_edges = read_json(RawFileId("2026-01-15", "00", "large_edges", "k2").seal_meta_path(raw))
     assert (meta_edges["first_seq"], meta_edges["last_seq"], meta_edges["lines"]) == (
         e_first.seq,
         e_last.seq,
         3,
     )
+    assert (meta_edges["first_t"], meta_edges["last_t"]) == (e_first.t, e_last.t)
 
     manifest = build_manifest(raw, man, "2026-01-15", FakeClock(T0 + DAY_MS))
     assert manifest["completeness"]["complete"], manifest["completeness"]

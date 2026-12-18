@@ -127,6 +127,29 @@ def test_sequence_reservation_persists_before_issue(tmp_path: Path, monkeypatch:
     assert SeqAllocator(path, 4).next() > number
 
 
+def test_sequence_mismatch_stops_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mismatched allocation must never reach the buffer, even under python -O."""
+    raw, state = tmp_path / "raw", tmp_path / "state"
+    writer = RawWriter(raw, state, FakeClock(START))
+    first = writer.append("telemetry", "sensor", 1)
+    writer.flush()
+    allocate = writer.seq.next
+    monkeypatch.setattr(writer.seq, "next", lambda: allocate() + 1)
+
+    try:
+        with pytest.raises(RuntimeError, match="sequence mismatch"):
+            writer.append("telemetry", "sensor", 2)
+        assert writer.last_seq == first.seq
+        assert writer.lines_written == 1
+        with pytest.raises(ValueError, match="failed"):
+            writer.flush()
+    finally:
+        with pytest.raises(ValueError, match="not written"):
+            writer.close()
+
+    assert [event.seq for event in iter_events(raw)] == [first.seq]
+
+
 def record_day(root: Path, when: int = START) -> None:
     clock = FakeClock(when)
     with RawWriter(root / "raw", root / "state", clock) as writer:

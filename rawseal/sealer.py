@@ -54,7 +54,6 @@ log = logging.getLogger("rawseal.sealer")
 
 SEALER_LOCK_NAME = ".sealer.lock"
 _CHUNK = 1 << 20
-_LINE_SCAN_CHUNK = 1 << 16
 READONLY = 0o444
 DIR_MODE = 0o1775  # rwx for owner and group, sticky bit prevents deletion by non-owners
 
@@ -104,66 +103,6 @@ class SealPassReport:
     errors: list[str] = field(default_factory=list)
     cpu_s: float = 0.0
     last_ts: list[int] = field(default_factory=list)
-
-
-def _first_last(path: Path, chunk_size: int = _LINE_SCAN_CHUNK) -> tuple[bytes, bytes]:
-    """Return ``(first_line, last_line)`` without newlines, skipping leading/trailing blank lines."""
-    with open(path, "rb") as fh:
-        size = os.fstat(fh.fileno()).st_size
-        if size == 0:
-            return b"", b""
-
-        # Scan forward from byte 0, skipping any leading empty lines, until the first newline.
-        first_parts: list[bytes] = []
-        started = False
-        while True:
-            chunk = fh.read(chunk_size)
-            if not chunk:
-                break
-            if not started:
-                chunk = chunk.lstrip(b"\n")
-                if not chunk:
-                    continue
-                started = True
-            nl = chunk.find(b"\n")
-            if nl >= 0:
-                first_parts.append(chunk[:nl])
-                break
-            first_parts.append(chunk)
-        first = b"".join(first_parts)
-        if not first:
-            return b"", b""
-
-        # Skip trailing newline byte(s) at EOF.
-        end = size
-        while end > 0:
-            read_start = max(0, end - chunk_size)
-            fh.seek(read_start)
-            chunk = fh.read(end - read_start)
-            stripped = chunk.rstrip(b"\n")
-            if stripped:
-                end = read_start + len(stripped)
-                break
-            end = read_start
-        if end == 0:
-            return first, b""
-
-        # Scan backwards from `end` until the preceding newline (or start of file).
-        last_parts: list[bytes] = []
-        pos = end
-        while pos > 0:
-            read_start = max(0, pos - chunk_size)
-            fh.seek(read_start)
-            chunk = fh.read(pos - read_start)
-            nl = chunk.rfind(b"\n")
-            if nl >= 0:
-                last_parts.append(chunk[nl + 1 :])
-                break
-            last_parts.append(chunk)
-            pos = read_start
-        last_parts.reverse()
-        last = b"".join(last_parts)
-    return first, last
 
 
 def seal_file(
