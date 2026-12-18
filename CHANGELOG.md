@@ -12,6 +12,13 @@
 - Zstandard windows are limited to 128 MiB on both sides: `seal --window-log` takes 10 to 27, and readers refuse frames that need a larger window. Files sealed by earlier versions with a custom `window_log` above 27 need `zstd -d --long=N` or `rawseal.zst.decompressor(max_window_size=...)`.
 - On macOS, syncs use `F_FULLFSYNC`, falling back to `fsync` where the file system refuses it.
 - `TailReader` is documented as one instance per thread.
+- The sealer now hashes the compressed file through the same handle that wrote and verified it, and checks that the renamed file is still that file before it writes `seal.json` and before it removes the closed copy, instead of reading the path again after the rename.
+- `rawseal seal --adopt-orphans` (`seal_pending(adopt_orphans=True)`) deals with leftovers that were reported on every pass: a sealed file whose `seal.json` is gone gets a new `seal.json` computed from the sealed file (marked `"adopted": true`, because no closed copy is left to compare it with), and a `seal.json` whose sealed file and closed copy are both gone is renamed to `HH.seal.json.lost` so the day can be published. Without the flag, the errors now say what happened and what to do.
+- A provisional manifest can be built again on a live day. Each build replaces the earlier snapshot and its digest. Before, a second build failed once any new event had arrived.
+- Sequence and time continuity are checked against the newest earlier manifest, not only one for exactly the day before. A day with no data in between no longer hides a sequence gap.
+- Manifests report recorder downtime: `completeness.downtime` lists, for each writer start, the time from the last event before it to the start itself, and `completeness.downtime_ms` adds them up. A restart still counts as complete, but the hours with nothing recorded are now visible.
+- A manifest lists an earlier day that has archive files but no manifest as a problem, and a final manifest is refused while such a day lies between it and the previous manifest, because that day could never join the chain afterwards.
+- The docs now say that the manifest chain needs an outside record of its newest digest to detect a deleted latest day, and that the writer's sequence floor reads only the newest two days of archive files when the state directory is lost.
 
 ## 0.2.1 (2026-12-17)
 
