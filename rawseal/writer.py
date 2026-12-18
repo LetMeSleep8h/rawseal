@@ -531,7 +531,9 @@ class RawWriter:
             except OSError:
                 self._failed = True
                 raise
-            assert allocated == upcoming_seq
+            if allocated != upcoming_seq:
+                self._failed = True
+                raise RuntimeError(f"sequence mismatch: encoded {upcoming_seq}, allocated {allocated}")
             self.t_floor = now
             hf.buf += encoded
             self.last_seq = allocated
@@ -541,7 +543,7 @@ class RawWriter:
 
     def _check_usable(self) -> None:
         if self._failed:
-            raise ValueError("writer failed during I/O; close and restart it")
+            raise ValueError("writer failed; close and restart it")
         if self._closed:
             raise ValueError("writer is closed")
 
@@ -685,7 +687,7 @@ class RawWriter:
                 if self._failed:
                     self._close_handles_and_lock()
                     raise ValueError(
-                        "writer failed during I/O; events after the last good flush were not written"
+                        "writer failed; events after the last good flush were not written"
                     )
                 self._closing = True
             try:

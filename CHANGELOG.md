@@ -3,6 +3,10 @@
 ## Unreleased
 
 - `count_lines_bytes()` now includes complete blank lines in open part files. It still ignores an unfinished final line, and event readers still skip blanks.
+
+- `RawWriter.append()` now detects a sequence allocation mismatch even under `python -O`. It raises `RuntimeError` and stops the writer before buffering a mismatched record.
+
+- `rawseal cat` no longer prints a traceback when an archive file contains a damaged line. It prints the good lines before it, then one error line on stderr naming the file and line number (for example `error: store/raw/telemetry/sensor-01/2026-01-15/01.jsonl line 84: not valid JSON`) and exits non-zero. Readers raise the new `DamagedRecord` error, which carries the source path and line number.
 - A `seal.json` that cannot be read while the closed `.jsonl` is still present is now repaired once by sealing the hour again from the closed file. Before, every seal pass reported "sealed content differs from closed file".
 - Startup recovery opens leftover `.part` files without following symlinks, truncates them through checked file handles instead of by path, and checks that each name still points at the same file before renaming or removing it.
 - `RawWriter.append(..., t=...)` refuses a `t` more than one hour ahead of the clock (`max_future_ms=`, `None` turns the check off). Receive time never goes back, so one far-future timestamp used to pin every later event to it.

@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `rawseal`.
 
 ## Pick a first task
 
-Start with the two currently featured issues in the [README](https://github.com/javadzareei/rawseal#start-here-two-first-contributions). Before opening a PR, check whether the issue already has a PR linked and comment to say what you plan to take on. A focused docs correction or a synthetic regression test is welcome. No real datasets, accounts, or API keys are needed.
+Start with one of the [good first issues nobody has opened a pull request for yet](https://github.com/javadzareei/rawseal/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22%20-linked%3Apr). Before opening a PR, check whether the issue already has a PR linked and comment to say what you plan to take on. A focused docs correction or a synthetic regression test is welcome. No real datasets, accounts, or API keys are needed.
 
 ## Development setup
 

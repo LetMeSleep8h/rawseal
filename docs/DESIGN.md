@@ -108,7 +108,9 @@ If a crash occurs at any step, the next `seal_pending()` call repairs it:
 
 ## Failure and publication boundaries
 
-A write or sync failure poisons the writer instance. Close it before reopening and recovering
+A write or sync failure poisons the writer instance. If the allocator returns a different sequence
+number from the one encoded in an event, `append()` raises `RuntimeError` before buffering it and
+also marks the writer as failed. Close the writer before reopening and recovering
 the durable on-disk state. The shutdown gate excludes racing appends from the final flush, and
 retiring hours remain tracked until both data and directory transitions are durable.
 

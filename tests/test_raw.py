@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,10 +37,9 @@ from rawseal.paths import (
     validate_stream,
 )
 from rawseal.reader import TailReader, _TailFile, count_lines_bytes, iter_events, iter_lines
-from rawseal.record import RawEvent, control_payload, decode, encode, seq_t
+from rawseal.record import DamagedRecord, RawEvent, control_payload, decode, encode, seq_t
 from rawseal.sealer import (
     SealError,
-    _first_last,
     oldest_pending_age_ms,
     pending_hours,
     seal_file,
@@ -475,12 +475,12 @@ def test_tail_file_open_order_has_no_duplicate_part(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Fix 2 regression tests: sealer _first_last handles lines > 64 KiB / 1 MiB
+# Sealer metadata for lines larger than the read buffer
 # ---------------------------------------------------------------------------
 
 
-def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeClock) -> None:
-    """Fix 2: sealer._first_last and seal_file handle 2 MiB first, last, and single lines."""
+def test_sealer_handles_2mib_lines_at_file_boundaries(tmp_path: Path, clock: FakeClock) -> None:
+    """Check seal metadata for 2 MiB first, last, and single lines."""
     raw, state, man = tmp_path / "raw", tmp_path / "state", tmp_path / "manifests"
     two_mib = "Z" * (2 * 1024 * 1024)
 
@@ -496,18 +496,6 @@ def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeCloc
         e_last = w.append("large_edges", "k2", {"data": two_mib, "pos": "last"})
         w.close_all()
 
-    # Check _first_last directly on closed files before sealing.
-    f_single = RawFileId("2026-01-15", "00", "large_single", "k1").closed_path(raw)
-    first1, last1 = _first_last(f_single)
-    assert seq_t(first1) == (e_single.seq, e_single.t)
-    assert seq_t(last1) == (e_single.seq, e_single.t)
-    assert len(first1) > 2 * 1024 * 1024
-
-    f_edges = RawFileId("2026-01-15", "00", "large_edges", "k2").closed_path(raw)
-    first2, last2 = _first_last(f_edges)
-    assert seq_t(first2) == (e_first.seq, e_first.t)
-    assert seq_t(last2) == (e_last.seq, e_last.t)
-
     # Seal both files and verify metadata + manifest + round-trip read.
     rep = seal_pending(raw, level=1, window_log=20)
     assert not rep.errors and len(rep.sealed) == 2
@@ -518,12 +506,14 @@ def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeCloc
         e_single.seq,
         1,
     )
+    assert (meta_single["first_t"], meta_single["last_t"]) == (e_single.t, e_single.t)
     meta_edges = read_json(RawFileId("2026-01-15", "00", "large_edges", "k2").seal_meta_path(raw))
     assert (meta_edges["first_seq"], meta_edges["last_seq"], meta_edges["lines"]) == (
         e_first.seq,
         e_last.seq,
         3,
     )
+    assert (meta_edges["first_t"], meta_edges["last_t"]) == (e_first.t, e_last.t)
 
     manifest = build_manifest(raw, man, "2026-01-15", FakeClock(T0 + DAY_MS))
     assert manifest["completeness"]["complete"], manifest["completeness"]
@@ -633,6 +623,21 @@ def test_seal_uses_size_of_open_file(
     monkeypatch.setattr(os.path, "getsize", lambda path: size + 1 if path == closed else getsize(path))
     result = seal_file(raw, fid, level=3, window_log=20, clock=clock)
     assert result["content_bytes"] == size
+
+
+def test_oldest_pending_age_uses_day_and_hour(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pending = [
+        SimpleNamespace(day="2026-01-16", hour="00", stream="beta"),
+        SimpleNamespace(day="2026-01-15", hour="23", stream="alpha"),
+        SimpleNamespace(day="2026-01-15", hour="21", stream="zeta"),
+        SimpleNamespace(day="2026-01-15", hour="22", stream="delta"),
+    ]
+    monkeypatch.setattr("rawseal.sealer.pending_hours", lambda raw_dir, streams=None: pending)
+
+    assert oldest_pending_age_ms(tmp_path, T0 + DAY_MS + HOUR_MS) == 3 * HOUR_MS
+    assert oldest_pending_age_ms(tmp_path, T0) == 0
+    pending.clear()
+    assert oldest_pending_age_ms(tmp_path, T0) is None
 
 
 def test_sealer_crash_repair_and_status(tmp_path: Path, clock: FakeClock) -> None:
@@ -795,3 +800,15 @@ def test_open_part_counts_blank_lines_without_changing_reader_results(
         assert list(iter_events(raw, state_dir=state)) == [first]
         with TailReader(raw, state, start_ms=0) as tail:
             assert tail.poll() == [first]
+
+
+def test_open_part_reports_damaged_record_on_its_physical_line(tmp_path: Path) -> None:
+    raw = tmp_path / "raw"
+    path = RawFileId("2026-01-15", "00", "telemetry", "s1").part_path(raw)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\n\nnot JSON\n")
+
+    with pytest.raises(DamagedRecord) as error:
+        list(iter_events(raw))
+    assert error.value.source == path
+    assert error.value.line_number == 3

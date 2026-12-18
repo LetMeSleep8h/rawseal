@@ -23,12 +23,12 @@ A longer description: writers append compact JSON Lines to hourly files per `(st
 
 > **Platform requirement:** `rawseal` relies on POSIX file semantics (`fcntl.flock`, `os.fsync` on directories, atomic `os.replace`/`os.link`, `os.pread`, `O_NOFOLLOW`, and POSIX permissions/ownership) and targets **Linux and macOS**. Windows and other non-POSIX platforms are not supported: `fcntl` is unavailable there, so importing `rawseal` fails immediately (`ModuleNotFoundError`) rather than running without store locks.
 
-## Start here: two first contributions
+## Start here: first contributions
 
-- **Docs only:** [#8 · Correct one filename in the README](https://github.com/javadzareei/rawseal/issues/8). No Python setup required.
-- **Python + one test:** [#19 · Make the oldest-pending-hour check explicit](https://github.com/javadzareei/rawseal/issues/19). The issue lists the code, expected behavior, and test command.
+- **Python + one test:** pick one of the [good first issues nobody has opened a pull request for yet](https://github.com/javadzareei/rawseal/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22%20-linked%3Apr). Each one names the code to change and how to check the result.
+- **No setup:** [try the low-volume demo](https://github.com/javadzareei/rawseal/blob/main/docs/low-volume-demo.md) and [open an issue](https://github.com/javadzareei/rawseal/issues/new/choose) about anything that was unclear.
 
-Leave a comment on the issue before starting so two people don't work on the same change. See [CONTRIBUTING.md](https://github.com/javadzareei/rawseal/blob/main/CONTRIBUTING.md) for setup, and [try the low-volume demo](https://github.com/javadzareei/rawseal/blob/main/docs/low-volume-demo.md) to see what the tool catches.
+Leave a comment on the issue before starting so two people don't work on the same change. See [CONTRIBUTING.md](https://github.com/javadzareei/rawseal/blob/main/CONTRIBUTING.md) for setup.
 
 ## Features
 
@@ -257,7 +257,7 @@ Run `rawseal --help` or `rawseal <command> --help` for full flag details.
 
 ## Contributing
 
-Start with the [two picked issues](https://github.com/javadzareei/rawseal#start-here-two-first-contributions), or read the [contributing guide](https://github.com/javadzareei/rawseal/blob/main/CONTRIBUTING.md) before proposing a change.
+Start with the [first contributions](https://github.com/javadzareei/rawseal#start-here-first-contributions) above, or the [help wanted](https://github.com/javadzareei/rawseal/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22%20-linked%3Apr) issues for larger tasks, and read the [contributing guide](https://github.com/javadzareei/rawseal/blob/main/CONTRIBUTING.md) before proposing a change. Every merged pull request is credited to its author in the GitHub release notes.
 
 ## AI use
 

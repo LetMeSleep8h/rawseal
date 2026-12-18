@@ -13,6 +13,7 @@ merge the files of one hour by ``seq`` and then advance to the next hour.
 from __future__ import annotations
 
 import heapq
+import json
 import os
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -34,6 +35,7 @@ from .paths import (
 )
 from .record import (
     DEFAULT_MAX_RECORD_BYTES,
+    DamagedRecord,
     RawEvent,
     decode,
     seq_t,
@@ -52,32 +54,46 @@ _MAX_DATETIME_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
 def iter_lines(
     path: Path, state: str, *, max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
 ) -> Iterator[bytes]:
-    """Yield bounded, nonempty complete lines from an hour file."""
-    yield from _iter_file_lines(path, state, max_record_bytes)
+    """Yield bounded complete lines from an hour file in any readable state."""
+    yield from (
+        line for _number, line in _iter_numbered_lines(path, state, max_record_bytes=max_record_bytes)
+    )
 
 
-def _iter_file_lines(
-    path: Path, state: str, max_record_bytes: int, *, include_blank: bool = False,
-) -> Iterator[bytes]:
+def _iter_numbered_lines(
+    path: Path, state: str, *, max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
+    include_blank: bool = False,
+) -> Iterator[tuple[int, bytes]]:
+    """Yield complete lines and their physical line numbers, skipping blanks by default."""
     validate_record_limit(max_record_bytes)
     path = Path(path)
     with open(path, "rb") as fh:
         if state == SEALED:
             with decompressor().stream_reader(fh, read_across_frames=True, closefd=False) as reader:
-                yield from _iter_chunks(reader, path, max_record_bytes, require_newline=True)
+                chunks = _iter_chunks(
+                    reader, path, max_record_bytes, require_newline=True, keep_blank=True
+                )
+                yield from _numbered(chunks, include_blank=include_blank)
         else:
-            yield from _iter_chunks(
-                fh, path, max_record_bytes, require_newline=state == CLOSED, include_blank=include_blank,
+            chunks = _iter_chunks(
+                fh, path, max_record_bytes, require_newline=state == CLOSED, keep_blank=True
             )
+            yield from _numbered(chunks, include_blank=include_blank)
+
+
+def _numbered(lines: Iterator[bytes], *, include_blank: bool = False) -> Iterator[tuple[int, bytes]]:
+    for line_number, line in enumerate(lines, start=1):
+        if include_blank or line:
+            yield line_number, line
 
 
 def _iter_chunks(
-    fh: BinaryIO, path: Path, limit: int, *, require_newline: bool, include_blank: bool = False,
+    fh: BinaryIO, path: Path, limit: int, *, require_newline: bool, keep_blank: bool = False,
 ) -> Iterator[bytes]:
     rest = b""
     while chunk := fh.read(_CHUNK):
         lines, rest = split_record_chunk(rest, chunk, limit, path)
-        yield from (line for line in lines if include_blank or line)
+        yield from lines if keep_blank else (line for line in lines if line)
     if rest and require_newline:
         raise ValueError(f"{path}: file does not end with a newline")
 
@@ -95,9 +111,16 @@ def iter_file(
     for candidate, state in paths:
         emitted = False
         try:
-            for line in iter_lines(candidate, state, max_record_bytes=max_record_bytes):
+            lines = _iter_numbered_lines(candidate, state, max_record_bytes=max_record_bytes)
+            for line_number, line in lines:
                 emitted = True
-                yield decode(line, stream=fid.stream, key=fid.key)
+                try:
+                    event = decode(line, stream=fid.stream, key=fid.key)
+                except json.JSONDecodeError:
+                    raise DamagedRecord(candidate, line_number, "not valid JSON") from None
+                except ValueError as exc:
+                    raise DamagedRecord(candidate, line_number, str(exc)) from exc
+                yield event
             return
         except FileNotFoundError as exc:
             if emitted:
@@ -515,7 +538,9 @@ def count_lines_bytes(
     """Count complete lines and bytes, including blank lines in open part files."""
     lines = 0
     size = 0
-    for line in _iter_file_lines(path, state, max_record_bytes, include_blank=state == PART):
+    for _, line in _iter_numbered_lines(
+        path, state, max_record_bytes=max_record_bytes, include_blank=state == PART,
+    ):
         lines += 1
         size += len(line) + 1
     return lines, size

@@ -38,7 +38,16 @@ from .paths import (
     validate_stream,
 )
 from .reader import TailReader, count_lines_bytes, files_by_hour, iter_events, iter_file, iter_lines
-from .record import DEFAULT_MAX_RECORD_BYTES, RawEvent, RecordTooLong, control_payload, decode, encode, seq_t
+from .record import (
+    DEFAULT_MAX_RECORD_BYTES,
+    DamagedRecord,
+    RawEvent,
+    RecordTooLong,
+    control_payload,
+    decode,
+    encode,
+    seq_t,
+)
 from .sealer import (
     Ownership,
     SealError,
@@ -71,6 +80,7 @@ __all__ = [
     "DAY_MS",
     "DEFAULT_RESTART_EVENT",
     "DEFAULT_MAX_RECORD_BYTES",
+    "DamagedRecord",
     "HOUR_MS",
     "MANIFEST_VERSION",
     "MARKER_NAME",
