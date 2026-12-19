@@ -372,8 +372,8 @@ def _cmd_cat(args: argparse.Namespace) -> int:
 
 def _cmd_tail(args: argparse.Namespace) -> int:
     _store, raw_dir, state_dir, _manifest_dir = _store_dirs(args)
-    if not math.isfinite(args.poll_interval) or args.poll_interval < 0:
-        print("error: --poll-interval must be non-negative", file=sys.stderr)
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        print("error: --poll-interval must be positive", file=sys.stderr)
         return 2
     if args.max_events <= 0:
         print("error: --max-events must be positive", file=sys.stderr)
@@ -571,7 +571,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--poll-interval",
         type=float,
         default=0.5,
-        help="Seconds to sleep between idle polls when --follow is set (default: 0.5)",
+        help="Positive seconds to sleep between idle polls when --follow is set (default: 0.5)",
     )
     p_tail.add_argument(
         "--limit",
@@ -598,7 +598,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         return int(args.func(args))
-    except (DamagedRecord, RecordTooLong) as exc:
+    except (DamagedRecord, RecordTooLong, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

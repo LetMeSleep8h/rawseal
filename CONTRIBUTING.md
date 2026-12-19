@@ -37,6 +37,12 @@ python -m pytest -q
 3. Update `README.md` or `docs/DESIGN.md` when behavior, CLI flags, or file formats change.
 4. Ensure `ruff check .`, `python -m pytest -q`, and the README quickstart all pass cleanly.
 
+## Recognition
+
+Every merged pull request is credited in [CONTRIBUTORS.md](CONTRIBUTORS.md) and
+in the release notes, and issue reports, reviews and discussion count as
+contributions too. [GOVERNANCE.md](GOVERNANCE.md#recognition) has the details.
+
 ## Code of Conduct
 
 Everyone who takes part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

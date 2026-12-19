@@ -3,9 +3,13 @@
 ## Unreleased
 
 - `count_lines_bytes()` now includes complete blank lines in open part files. It still ignores an unfinished final line, and event readers still skip blanks.
+- The CLI prints a one-line error for filesystem failures instead of a traceback. `tail --poll-interval` now requires a finite, positive value.
+
+## 0.3.0 (2026-12-18)
+
+This release also contains the changes listed for 0.2.1, which was prepared but never published to PyPI. Read the notes on zstd windows and future timestamps before upgrading.
 
 - `RawWriter.append()` now detects a sequence allocation mismatch even under `python -O`. It raises `RuntimeError` and stops the writer before buffering a mismatched record.
-
 - `rawseal cat` no longer prints a traceback when an archive file contains a damaged line. It prints the good lines before it, then one error line on stderr naming the file and line number (for example `error: store/raw/telemetry/sensor-01/2026-01-15/01.jsonl line 84: not valid JSON`) and exits non-zero. Readers raise the new `DamagedRecord` error, which carries the source path and line number.
 - A `seal.json` that cannot be read while the closed `.jsonl` is still present is now repaired once by sealing the hour again from the closed file. Before, every seal pass reported "sealed content differs from closed file".
 - Startup recovery opens leftover `.part` files without following symlinks, truncates them through checked file handles instead of by path, and checks that each name still points at the same file before renaming or removing it.
@@ -16,9 +20,14 @@
 - Zstandard windows are limited to 128 MiB on both sides: `seal --window-log` takes 10 to 27, and readers refuse frames that need a larger window. Files sealed by earlier versions with a custom `window_log` above 27 need `zstd -d --long=N` or `rawseal.zst.decompressor(max_window_size=...)`.
 - On macOS, syncs use `F_FULLFSYNC`, falling back to `fsync` where the file system refuses it.
 - `TailReader` is documented as one instance per thread.
-
-## 0.2.1 (2026-12-17)
-
+- The hour part file `HH.jsonl.part` is opened with `O_NOFOLLOW`, so the writer no longer follows a symlink planted at its path.
+- `parse_time_ms` accepts only ASCII digits for millisecond timestamps, so `"1_000"`, `"+5"` and other Unicode digits are refused. ISO times and day and hour names are computed with integer arithmetic, so far-future values keep millisecond precision.
+- The sealer takes the raw byte count from the open file it compresses instead of from the path.
+- `oldest_pending_age_ms` picks the oldest pending hour by UTC day and hour.
+- The package ships a `py.typed` marker, so type checkers use rawseal's inline annotations.
+- Removed the unused private `_first_last` sealer helper.
+- Docs and tests: the README shows the per-day publication lock file name, SECURITY.md names the supported series and links private reporting, the macOS CI job runs on an Intel runner, and new tests cover record boundaries across chunked reads, tail polling, seal lock contention and invalid `cat` arguments.
+- Project files: issue forms, a pull request template, a governance document, a current status section in the roadmap, a pinned PyPI publish action, a weekly Dependabot check for GitHub Actions and a CONTRIBUTORS.md file.
 - `verify --expect-low-volume YYYY-MM-DD` (repeatable, used with `--min-volume-ratio`) marks a day known to be quiet, such as a holiday or a short trading session. That day is not compared, and it is left out of other days' baselines, which reach further back for ordinary days. `verify_volume()` takes the same list as `expected_low_days`. Suggested by a reader of the launch article.
 - A second `RawWriter` on the same raw directory is now refused even when it uses a different state directory. Before, only the state directory was locked, so two writers could share one raw directory and the second could cut the first writer's open part files and reuse its sequence numbers. The raw directory now has its own lock file, `.writer.lock`.
 - `seal_pending` now redoes a sealed hour whose `.jsonl.zst` is damaged when the closed `.jsonl` copy is still there and matches the content hash in `seal.json`. Before, it reported the two files as different and kept both, so the hour never got a good sealed copy.
