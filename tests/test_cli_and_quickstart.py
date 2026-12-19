@@ -307,3 +307,25 @@ def test_tail_broken_pipe_is_quiet(
         assert cli_main(["tail", "--store", str(tmp_path)]) == 0
     assert attempted
     assert capsys.readouterr().err == ""
+
+
+def test_tail_reports_reader_oserror_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_reader(*args: object, **kwargs: object) -> None:
+        raise OSError("synthetic file read failure")
+
+    monkeypatch.setattr("rawseal.cli.TailReader", fail_reader)
+    assert cli_main(["tail", "--store", str(tmp_path)]) == 1
+    assert capsys.readouterr() == ("", "error: synthetic file read failure\n")
+
+
+def test_tail_rejects_zero_poll_interval_before_opening_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unexpected_reader(*args: object, **kwargs: object) -> None:
+        pytest.fail("invalid poll interval must be rejected before opening the reader")
+
+    monkeypatch.setattr("rawseal.cli.TailReader", unexpected_reader)
+    assert cli_main(["tail", "--store", str(tmp_path), "--follow", "--poll-interval", "0"]) == 2
+    assert capsys.readouterr() == ("", "error: --poll-interval must be positive\n")

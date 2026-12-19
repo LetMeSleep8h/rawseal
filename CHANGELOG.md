@@ -9,6 +9,7 @@
 - Manifests report recorder downtime: `completeness.downtime` lists, for each writer start, the time from the last event before it to the start itself, and `completeness.downtime_ms` adds them up. A restart still counts as complete, but the hours with nothing recorded are now visible.
 - A manifest lists an earlier day that has archive files but no manifest as a problem, and a final manifest is refused while such a day lies between it and the previous manifest, because that day could never join the chain afterwards.
 - The docs now say that the manifest chain needs an outside record of its newest digest to detect a deleted latest day, and that the writer's sequence floor reads only the newest two days of archive files when the state directory is lost.
+- The CLI prints a one-line error for filesystem failures instead of a traceback. `tail --poll-interval` now requires a finite, positive value.
 
 ## 0.3.0 (2026-12-18)
 
