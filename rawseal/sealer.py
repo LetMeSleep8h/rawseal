@@ -187,7 +187,8 @@ def seal_file(
             if verify_digest.hexdigest() != content_sha or verify_size != size:
                 raise SealError(f"verification failed for {closed}")
             zst_sha, zst_bytes = zst_hasher.hexdigest(), zst_hasher.size
-            os.fchmod(dst.fileno(), READONLY)
+            # Sealed archives are meant to be readable by every local user (README: 0444).
+            os.fchmod(dst.fileno(), READONLY)  # NOSONAR
             sealed_st = os.fstat(dst.fileno())
             if sealed_st.st_size != zst_bytes:
                 raise SealError(f"verification failed for {closed}: archive size changed")
