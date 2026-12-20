@@ -170,3 +170,57 @@ def test_split_gap(gap, ranges, crash, missing) -> None:
     got_missing: list[list[int]] = []
     _split_gap(gap[0], gap[1], ranges, got_crash, got_missing)
     assert (got_crash, got_missing) == (crash, missing)
+
+
+def test_keep_records_the_gap_before_any_recovered_hour_file_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw, state = tmp_path / "raw", tmp_path / "state"
+    horizon, last = _crash_mid_flush(raw, state, monkeypatch)
+
+    def killed(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EIO, "fixture: killed while closing a recovered hour file")
+
+    # The restart comes after the crashed hour ended, so recovery closes its files.
+    later = FakeClock(START + 2 * 3600 * 1000)
+    with monkeypatch.context() as patches:
+        patches.setattr(writer_module, "close_hour_file", killed)
+        with pytest.raises(OSError, match="killed while closing"):
+            RawWriter(raw, state, later, seq_block=100, unflushed="keep")
+    # Nothing was closed, and the gap is already on disk for whatever seals the files later.
+    assert list(raw.rglob("*.jsonl.part")) and not list(raw.rglob("*.jsonl"))
+    ranges = read_crash_gaps(raw)
+    assert len(ranges) == 1 and ranges[0][0] == horizon + 1 and ranges[0][1] <= last
+
+
+def test_trim_reads_each_byte_of_the_tail_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw, state = tmp_path / "raw", tmp_path / "state"
+    w = RawWriter(raw, state, FakeClock(START), seq_block=1000)
+    for i in range(500):
+        w.append("telemetry", "a", {"i": i})
+    w.flush()
+    part = next(raw.glob("telemetry/a/*/*.jsonl.part"))
+    copy = tmp_path / "copy.jsonl.part"
+    copy.write_bytes(part.read_bytes())
+    w.close()
+    lines = copy.read_bytes().splitlines(keepends=True)
+    horizon = json.loads(lines[99])["seq"]
+
+    read = 0
+    real_pread = os.pread
+
+    def counting_pread(fd: int, n: int, offset: int) -> bytes:
+        nonlocal read
+        read += n
+        return real_pread(fd, n, offset)
+
+    monkeypatch.setattr(writer_module.os, "pread", counting_pread)
+    size_after, cut = writer_module._trim_above_horizon(copy, horizon, chunk_size=256)
+
+    assert cut == 400
+    assert copy.read_bytes() == b"".join(lines[:100])
+    assert size_after == copy.stat().st_size
+    # Only the cut tail and the line that stopped the scan, plus at most one chunk, are read.
+    assert read <= len(b"".join(lines[99:])) + 256

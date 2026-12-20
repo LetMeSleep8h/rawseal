@@ -22,7 +22,7 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -218,20 +218,28 @@ def _trim_above_horizon(
     with _open_for_repair(path) as (fd, size):
         end = size
         cut = 0
+        # ``buf`` holds the bytes ``[buf_start, ...)`` read so far. Each byte is read once:
+        # a new chunk is only fetched when the line being scanned starts before ``buf``,
+        # and then only that unfinished line is kept from the old buffer.
+        buf = b""
+        buf_start = size
         while end > 0:
-            # Find the start of the line that ends at ``end`` (``end - 1`` is its newline).
-            pos = end - 1
-            start = 0
-            while pos > 0:
-                read_start = max(0, pos - chunk_size)
-                data = os.pread(fd, pos - read_start, read_start)
-                idx = data.rfind(b"\n")
+            nl = end - 1  # this line's newline
+            while True:
+                held = max(nl - buf_start, 0)  # bytes of this line already in ``buf``
+                idx = buf.rfind(b"\n", 0, held)
                 if idx >= 0:
-                    start = read_start + idx + 1
+                    start = buf_start + idx + 1
                     break
-                pos = read_start
-            check_record_size(end - 1 - start, max_record_bytes, path)
-            line = os.pread(fd, end - 1 - start, start)
+                if buf_start == 0:
+                    start = 0
+                    break
+                check_record_size(held, max_record_bytes, path)
+                read_start = max(0, buf_start - chunk_size)
+                buf = os.pread(fd, buf_start - read_start, read_start) + buf[:held]
+                buf_start = read_start
+            check_record_size(nl - start, max_record_bytes, path)
+            line = buf[start - buf_start : nl - buf_start]
             if line and seq_t(line)[0] <= horizon:
                 break
             cut += int(bool(line))
@@ -298,6 +306,7 @@ def recover_parts(
     *,
     max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
     horizon_seq: int | None = None,
+    before_close: Callable[[RecoveryReport], None] | None = None,
 ) -> RecoveryReport:
     """Repair leftover ``.jsonl.part`` files and recover high-water ``seq`` and ``t``.
 
@@ -305,6 +314,9 @@ def recover_parts(
     a larger ``seq`` are also cut from open ``.part`` files: they reached the disk but no
     flush ever confirmed them, and a crash in the middle of a flush can leave some of them
     without the lines of other keys that came before them.
+
+    ``before_close`` is called with the report once every file is repaired and ``max_seq``
+    is known, before any recovered hour file is closed and so becomes eligible for sealing.
     """
     raw_dir = Path(raw_dir)
     report = RecoveryReport()
@@ -355,6 +367,8 @@ def recover_parts(
             meta = read_json_dict(path)
             report.max_seq = max(report.max_seq, _opt_int(meta.get("last_seq")) or 0)
             report.max_t = max(report.max_t, _opt_int(meta.get("last_t")) or 0)
+    if before_close is not None:
+        before_close(report)
     floor_t = max(now_ms, report.max_t, marker_t)
     current = hour_key(floor_t)
     for (fid, path, _state), rec, st in zip(parts, report.files, stats, strict=True):
@@ -492,13 +506,19 @@ class RawWriter:
             prev_seq = _opt_int(prev.get("seq"))
             prev_t = _opt_int(prev.get("t")) or 0
             usable_seq = prev_seq if marker_error is None else None
+
+            def keep_crash_gap(report: RecoveryReport) -> None:
+                # Recorded before recovered hour files close: a closed file can be sealed
+                # and put in a manifest, which must already know why its seq skip.
+                if usable_seq is not None and report.max_seq > usable_seq:
+                    report.crash_gap = [usable_seq + 1, report.max_seq]
+                    record_crash_gap(self.raw_dir, usable_seq + 1, report.max_seq)
+
             self.recovery = recover_parts(
                 self.raw_dir, self.clock.now_ms(), prev_t, max_record_bytes=max_record_bytes,
                 horizon_seq=usable_seq if unflushed == "trim" else None,
+                before_close=keep_crash_gap if unflushed == "keep" else None,
             )
-            if unflushed == "keep" and usable_seq is not None and self.recovery.max_seq > usable_seq:
-                self.recovery.crash_gap = [usable_seq + 1, self.recovery.max_seq]
-                record_crash_gap(self.raw_dir, usable_seq + 1, self.recovery.max_seq)
             if marker_error is not None:
                 self.recovery.marker_error = marker_error
                 log.warning(
