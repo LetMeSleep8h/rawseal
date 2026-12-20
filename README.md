@@ -122,6 +122,7 @@ assert [e.seq for e in events] == [e.seq for e in all_events]
     flushed.json         # {"seq": ..., "t": ...} durable flush horizon for TailReader
   raw/
     .sealer.lock         # exclusive flock held by the single active seal_pending() pass
+    .crash_gaps.json     # seq ranges kept past a crashed flush (RawWriter(unflushed="keep") only)
     .YYYY-MM-DD.publication.lock  # serializes final publication with the creation of hour files
     .YYYY-MM-DD.finalized # durable fence against creating new files for that day
     {stream}/{key}/{YYYY-MM-DD}/
@@ -200,6 +201,13 @@ Run `rawseal --help` or `rawseal <command> --help` for full flag details.
   establishes the durable boundary. A write or sync failure makes that writer instance unusable,
   and `close()` then raises `ValueError` after releasing its locks, because the events buffered
   since the last good flush were lost. On macOS, syncs use `F_FULLFSYNC`.
+- **After a crash**: a writer killed in the middle of a flush can leave some lines on disk that
+  no flush confirmed, for example a later line of one key without an earlier line of another
+  key. By default the next `RawWriter` cuts every such line, so the archive holds exactly what
+  `state/flushed.json` confirmed and daily manifests stay gap-free. Pass `unflushed="keep"` to
+  keep them instead: the writer records the range in `raw/.crash_gaps.json`, and manifests list
+  holes inside it as `crash_skips` rather than `missing_seq`, so the day still counts as
+  complete. Nothing is cut or recorded when `flushed.json` is missing or unusable.
 - **Explicit timestamps**: `append(..., t=...)` refuses a `t` more than one hour ahead of the
   clock, because receive time never goes back and one bad timestamp would hold every later event
   at it. Pass `max_future_ms=` to `RawWriter` to change the limit, or `None` to turn it off.

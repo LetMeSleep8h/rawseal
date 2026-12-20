@@ -127,6 +127,7 @@ CHILD_COMMON = textwrap.dedent(
 
     BASE_MS, MONO0_NS, SPEED = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
     SEQ_BLOCK = int(sys.argv[5])
+    UNFLUSHED = sys.argv[6] if len(sys.argv) > 6 else "trim"
 
     class SpeedClock(Clock):
         def now_ms(self):
@@ -143,7 +144,7 @@ WRITER = CHILD_COMMON + textwrap.dedent(
     """
     from rawseal import ALL, RawWriter, control_payload
     with RawWriter(store / "raw", store / "state", clock, seq_block=SEQ_BLOCK,
-                   streams=["control", "telemetry"]) as w:
+                   streams=["control", "telemetry"], unflushed=UNFLUSHED) as w:
         # The restart event explains the unused seq numbers of the previous block.
         w.append("control", ALL, control_payload("writer_start"))
         n = 0
@@ -166,12 +167,14 @@ SEALER = CHILD_COMMON + textwrap.dedent(
 )
 
 
-def _spawn(script: str, store: Path, base_ms: int, mono0: int) -> subprocess.Popen[bytes]:
+def _spawn(
+    script: str, store: Path, base_ms: int, mono0: int, unflushed: str = "trim"
+) -> subprocess.Popen[bytes]:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(SRC), env.get("PYTHONPATH", "")) if p)
     return subprocess.Popen(
         [sys.executable, "-c", script, str(store), str(base_ms), str(mono0), str(SPEED),
-         str(SEQ_BLOCK)],
+         str(SEQ_BLOCK), unflushed],
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -189,7 +192,8 @@ def _kill(proc: subprocess.Popen[bytes]) -> None:
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="needs POSIX signals")
-def test_sigkill_writer_and_sealer_then_recover_and_verify(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unflushed", ["trim", "keep"])
+def test_sigkill_writer_and_sealer_then_recover_and_verify(tmp_path: Path, unflushed: str) -> None:
     rng = random.Random(20261220)
     rounds = 6
     store = tmp_path / "store"
@@ -200,7 +204,7 @@ def test_sigkill_writer_and_sealer_then_recover_and_verify(tmp_path: Path) -> No
 
     flushed_seqs: list[int] = []
     for _ in range(rounds):
-        writer = _spawn(WRITER, store, base_ms, mono0)
+        writer = _spawn(WRITER, store, base_ms, mono0, unflushed)
         sealer = _spawn(SEALER, store, base_ms, mono0)
         time.sleep(0.6 + rng.random() * 0.8)  # let the writer get past start-up
         victims = [writer, sealer]
@@ -217,7 +221,7 @@ def test_sigkill_writer_and_sealer_then_recover_and_verify(tmp_path: Path) -> No
     # Reopen after the last simulated day has ended, close every hour, seal everything.
     end_ms = base_ms + (time.monotonic_ns() - mono0) * SPEED // 1_000_000
     clock = FakeClock(end_ms + 2 * DAY_MS)
-    with RawWriter(raw, state, clock, streams=["control", "telemetry"]) as w:
+    with RawWriter(raw, state, clock, streams=["control", "telemetry"], unflushed=unflushed) as w:
         w.close_all()
     report = seal_pending(raw, level=3, window_log=20, clock=clock)
     assert not report.errors, report.errors
@@ -239,23 +243,11 @@ def test_sigkill_writer_and_sealer_then_recover_and_verify(tmp_path: Path) -> No
     assert len(sealed) == len({p.relative_to(raw) for p in sealed})
     days = sorted({p.parent.name for p in sealed})
     assert len(days) >= 2, days
-    # Horizon per writer lifetime: each lifetime reserves its own seq block.
-    horizon = {seq // SEQ_BLOCK: seq for seq in flushed_seqs}
     for day in days:
         manifest = build_manifest(raw, manifests, day, clock=clock)
         assert verify_files(store, manifest) == []
-        completeness = manifest["completeness"]
-        for key in ("duplicates", "out_of_order", "t_backwards"):
-            assert completeness[key] == 0, (day, key, completeness)
-        assert completeness["problems"] == [], (day, completeness)
-        # A kill during a flush can leave later records of one key on disk without the
-        # earlier ones of another key. Such holes are only allowed above the durable
-        # flush horizon of that writer lifetime, never at or below it.
-        for first, last in completeness["missing_seq"]:
-            for seq in range(first, last + 1):
-                assert seq > horizon.get(seq // SEQ_BLOCK, -1), (day, seq, horizon)
-        problems = verify_coverage(raw, day, manifest)
-        if completeness["missing_seq"]:
-            problems = [p for p in problems if not p.endswith("manifest records incomplete data")]
-        assert problems == [], (day, problems)
+        assert verify_coverage(raw, day, manifest) == [], (day, manifest["completeness"])
+        # "trim" leaves no lines past a horizon; "keep" may report crash_skips.
+        if unflushed == "trim":
+            assert manifest["completeness"]["crash_skips"] == []
     assert verify_chain(manifests) == []

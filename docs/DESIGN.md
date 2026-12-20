@@ -41,6 +41,7 @@ Data and directory syncs go through `full_fsync()`, which uses `F_FULLFSYNC` whe
 On startup, `recover_parts()` scans leftover `.jsonl.part` files:
 
 1. Any trailing incomplete line (bytes after the final `\n`) is truncated and `fsync`'d using backward chunk scanning (handling lines of arbitrary length and skipping trailing blank lines). The file is opened with `O_NOFOLLOW`, made writable through that handle, and truncated with `ftruncate` on a second handle checked to be the same inode. Before a `.part` file is renamed, linked, or removed in step 3, its name is checked to still point at that inode.
+   With a usable `flushed.json` and the default `unflushed="trim"`, whole trailing lines whose `seq` is above the marker's `seq` are then cut too (read backwards from the end, since lines in one hour file are in `seq` order). They reached the disk, but no flush confirmed them, and a crash in the middle of a flush can leave some of them without lines of other keys that came before them. With `unflushed="keep"` they stay, and `[marker seq + 1, recovered max seq]` is added to `raw/.crash_gaps.json` instead.
 2. High-water `max_seq` and `max_t` are recovered from repaired `.part` files and the most recent closed/sealed days.
 3. Each `.part` file is resolved deterministically:
    - `deleted-empty`: empty after truncation -> unlinked.
@@ -52,7 +53,7 @@ On startup, `recover_parts()` scans leftover `.jsonl.part` files:
 
 `flush()`, `flush_async()`, `close_all()`, and `close()` serialize buffer snapshot (`_take`) and disk writes (`_write_locked`) under a single `_flush_lock` (always acquired before the short buffer `_lock`), so concurrent flushes cannot reorder events, regress `flushed.json`, or race on hour rollover.
 
-Buffered lines are written to open `.jsonl.part` descriptors with `os.write` and flushed to disk with `os.fsync`. Only after every file in the flush batch is durable (and past-hour files are moved to `.jsonl`) does the writer atomically update `state/flushed.json` (via a unique temp file + `fsync` + `os.replace` + `fsync_dir`), advancing `flushed_seq` strictly monotonically.
+Buffered lines are written to open `.jsonl.part` descriptors with `os.write` and flushed to disk with `os.fsync`. Only after every file in the flush batch is durable does the writer atomically update `state/flushed.json` (via a unique temp file + `fsync` + `os.replace` + `fsync_dir`), advancing `flushed_seq` strictly monotonically. Past-hour files are moved to `.jsonl` only after that, so a closed or sealed file never holds lines past the horizon; after a crash those lines can only be in open `.part` files, where startup repair (section 3) finds them.
 
 If `flushed.json` exists but cannot be used (not JSON, not an object, or no integer `seq`), the writer recovers from the archive files as it would without a marker, logs a warning, and records the reason in `RawWriter.recovery.marker_error`.
 
@@ -98,7 +99,7 @@ If a crash occurs at any step, the next `seal_pending()` call repairs it:
 3. Performs a single hourly merged streaming pass over all sealed files to verify:
    - every non-empty line parses as a valid JSON object with integer `seq` and `t`,
    - actual decompressed `lines`, `content_bytes`, `content_sha256`, `first_seq`, `last_seq`, `first_t`, and `last_t` match `.seal.json` (recording verified values in manifest entries and flagging mismatches as problems),
-   - zero duplicate `seq`, zero out-of-order `seq`, zero unexpected `missing_seq` gaps (allowing gaps only at configured restart events),
+   - zero duplicate `seq`, zero out-of-order `seq`, zero unexpected `missing_seq` gaps (allowing gaps only at configured restart events, reported as `restart_skips`, and inside ranges recorded in `raw/.crash_gaps.json`, reported as `crash_skips`),
    - zero backward `t` jumps and all timestamps inside the UTC day,
    - presence of any caller-configured `required_streams` in every active hour (an empty day with non-empty `required_streams` is marked `complete=False`; an empty day without `required_streams` produces a valid 0-file manifest),
    - per-stream volume metrics (`events_per_s_avg`, `peak_hour`, `p99`, `max`, compression ratio).
