@@ -40,6 +40,7 @@ from .paths import (
     days_present,
     finalized_day_path,
     list_files,
+    read_crash_gaps,
     validate_stream,
 )
 from .record import DEFAULT_MAX_RECORD_BYTES, parse_record_line, split_record_chunk, validate_record_limit
@@ -180,6 +181,28 @@ def _scan(
         scanned.content_sha256 = digest.hexdigest()
 
 
+def _split_gap(
+    first: int,
+    last: int,
+    crash_ranges: list[list[int]],
+    crash_skips: list[list[int]],
+    missing: list[list[int]],
+) -> None:
+    """Split ``[first, last]``: parts inside recorded crash ranges go to ``crash_skips``."""
+    pos = first
+    for lo, hi in crash_ranges:
+        if hi < pos or lo > last:
+            continue
+        if lo > pos:
+            missing.append([pos, lo - 1])
+        crash_skips.append([max(pos, lo), min(hi, last)])
+        pos = min(hi, last) + 1
+        if pos > last:
+            return
+    if pos <= last:
+        missing.append([pos, last])
+
+
 def build_manifest(
     raw_dir: Path,
     manifest_dir: Path,
@@ -317,6 +340,8 @@ def build_manifest(
     t_backwards = 0
     missing: list[list[int]] = []
     restart_skips: list[list[int]] = []
+    crash_skips: list[list[int]] = []
+    crash_ranges = read_crash_gaps(raw_dir)
     restarts: list[int] = []
     downtime: list[dict[str, int]] = []
     first_seq: int | None = None
@@ -354,7 +379,10 @@ def build_manifest(
                 elif seq_val < prev_seq:
                     out_of_order += 1
                 elif seq_val > prev_seq + 1:
-                    (restart_skips if restart_flag else missing).append([prev_seq + 1, seq_val - 1])
+                    if restart_flag:
+                        restart_skips.append([prev_seq + 1, seq_val - 1])
+                    else:
+                        _split_gap(prev_seq + 1, seq_val - 1, crash_ranges, crash_skips, missing)
             if prev_t is not None and t_val < prev_t:
                 t_backwards += 1
             if first_seq is None:
@@ -485,6 +513,7 @@ def build_manifest(
             "out_of_order": out_of_order,
             "missing_seq": missing,
             "restart_skips": restart_skips,
+            "crash_skips": crash_skips,
             "restarts": restarts,
             "downtime": downtime,
             "downtime_ms": sum(item["ms"] for item in downtime),
