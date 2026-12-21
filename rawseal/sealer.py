@@ -48,7 +48,14 @@ from .fsutil import (
 from .paths import CLOSED, SEAL_META, SEALED, TMP, RawFileId, list_files
 from .record import DEFAULT_MAX_RECORD_BYTES, parse_record_line, split_record_chunk, validate_record_limit
 from .timeutil import Clock, day_start_ms
-from .zst import DEFAULT_LEVEL, DEFAULT_WINDOW_LOG, check_window_log, decompressor, seal_compressor
+from .zst import (
+    DEFAULT_LEVEL,
+    DEFAULT_WINDOW_LOG,
+    check_level,
+    check_window_log,
+    decompressor,
+    seal_compressor,
+)
 
 log = logging.getLogger("rawseal.sealer")
 
@@ -405,6 +412,7 @@ def seal_pending(
     concurrent sealer runs against the same store fail fast with ``InstanceLocked``.
     """
     validate_record_limit(max_record_bytes)
+    check_level(level)
     check_window_log(window_log)
     if max_files is not None and max_files < 0:
         raise ValueError("max_files must be non-negative")

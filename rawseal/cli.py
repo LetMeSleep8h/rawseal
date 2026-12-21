@@ -39,7 +39,25 @@ from .record import DEFAULT_MAX_RECORD_BYTES, DamagedRecord, RecordTooLong, enco
 from .sealer import Ownership, seal_pending
 from .timeutil import day_start_ms, next_day, parse_time_ms, validate_day
 from .writer import MARKER_NAME, check_marker
-from .zst import DEFAULT_LEVEL, DEFAULT_WINDOW_LOG, MAX_WINDOW_LOG, MIN_WINDOW_LOG, check_window_log
+from .zst import (
+    DEFAULT_LEVEL,
+    DEFAULT_WINDOW_LOG,
+    MAX_LEVEL,
+    MAX_WINDOW_LOG,
+    MIN_LEVEL,
+    MIN_WINDOW_LOG,
+    check_level,
+    check_window_log,
+)
+
+
+def _level_arg(text: str) -> int:
+    try:
+        return check_level(int(text))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"must be an integer from {MIN_LEVEL} to {MAX_LEVEL}"
+        ) from None
 
 
 def _window_log_arg(text: str) -> int:
@@ -436,7 +454,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_seal.add_argument("--store", default=".", help="Archive store root directory (default: .)")
     p_seal.add_argument("--raw-dir", help="Override raw directory (default: <store>/raw)")
     p_seal.add_argument(
-        "--level", type=int, default=DEFAULT_LEVEL, help=f"zstd level (default: {DEFAULT_LEVEL})"
+        "--level",
+        type=_level_arg,
+        default=DEFAULT_LEVEL,
+        help=f"zstd level from {MIN_LEVEL} to {MAX_LEVEL} (default: {DEFAULT_LEVEL})",
     )
     p_seal.add_argument(
         "--window-log",

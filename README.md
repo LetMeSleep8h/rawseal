@@ -172,6 +172,9 @@ Run `rawseal --help` or `rawseal <command> --help` for full flag details.
   - `rawseal cat`: `--day` is a shorthand for `[day, next_day)` and cannot be combined with `--start` or `--end`. Open `.jsonl.part` files are read only up to the flush marker in `--state-dir` (default `<store>/state`), so lines a running writer has not confirmed are left out. `--include-unflushed` reads them too, which suits an archive no writer is using. With no usable marker, `cat` warns and reads open files in full.
   - `rawseal tail`: `--max-events` caps events returned per `poll()` call; `--limit` caps total emitted events across polls; `--poll-interval` must be finite and `> 0`.
   - `rawseal seal`: `--owner-group` requires `--owner-user`; `--max-files` must be `>= 0`; `--window-log` must be from 10 to 27.
+    `--level` accepts -131072 through 22, including negative fast levels and 0 for the
+    zstd default. Out-of-range values are rejected before compression so the archive
+    metadata cannot record a level that zstd silently clamped.
   - `rawseal manifest`: `--stream` is only allowed with `--dry-run` (persistent daily manifests must cover all streams in the store).
   - `rawseal verify`: use `--raw-dir` for a custom raw directory. The JSON result separates
     `checksums_ok` from `complete` and lists uncovered paths in `coverage_problems`. Use
