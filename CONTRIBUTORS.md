@@ -33,3 +33,5 @@ Maintainer: [@javadzareei](https://github.com/javadzareei)
   - [#66](https://github.com/javadzareei/rawseal/pull/66) Cover tail polling, seal lock contention and invalid cat arguments
 - [@gardemia-desing](https://github.com/gardemia-desing)
   - [#59](https://github.com/javadzareei/rawseal/pull/59) Report damaged archive lines without a traceback in cat
+- [@limeefun](https://github.com/limeefun)
+  - [#70](https://github.com/javadzareei/rawseal/pull/70) Report CLI filesystem errors and reject zero poll intervals

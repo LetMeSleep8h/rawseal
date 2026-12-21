@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- `count_lines_bytes()` now includes complete blank lines in open part files. It still ignores an unfinished final line, and event readers still skip blanks.
+## 0.3.1 (2026-12-20)
+
 - The CLI prints a one-line error for filesystem failures instead of a traceback. `tail --poll-interval` now requires a finite, positive value.
 
 ## 0.3.0 (2026-12-18)
