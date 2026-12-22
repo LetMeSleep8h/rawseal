@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.4.0 (2026-12-21)
+## 0.4.0 (2026-12-22)
 
 Restarts after a crash or a power cut are safer, and daily manifests show gaps they used to hide. After a crash in the middle of a flush, lines that no flush confirmed are now cut by default; pass `unflushed="keep"` to keep them.
 
