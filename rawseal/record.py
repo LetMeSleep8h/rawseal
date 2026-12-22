@@ -45,6 +45,24 @@ class RecordTooLong(ValueError):
     """A JSON Lines record exceeded the configured byte limit."""
 
 
+class DamagedFile(ValueError):
+    """A whole hour file failed an integrity check, such as a missing final newline."""
+
+
+class DamagedRecord(ValueError):
+    """A stored record line could not be decoded.
+
+    Carries the ``source`` (usually the archive file path) and the 1-based
+    ``line_number`` within that file so callers can point the user at the
+    damaged line instead of showing a bare decode traceback.
+    """
+
+    def __init__(self, source: object, line_number: int, reason: str) -> None:
+        self.source = source
+        self.line_number = line_number
+        super().__init__(f"{source} line {line_number}: {reason}")
+
+
 def validate_record_limit(limit: int) -> None:
     """Require a strictly positive record byte limit."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:

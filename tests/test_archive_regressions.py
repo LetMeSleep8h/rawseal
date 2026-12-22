@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import rawseal.writer as writer_module
 from rawseal import (
     ALL,
     DAY_MS,
@@ -46,7 +47,7 @@ from rawseal import (
 from rawseal.cli import main as cli_main
 from rawseal.fsutil import atomic_write_bytes, sha256_file
 from rawseal.paths import CLOSED, SEAL_META, SEALED
-from rawseal.sealer import _first_last, run_forever
+from rawseal.sealer import run_forever
 from rawseal.timeutil import day_start_ms
 from rawseal.writer import _last_line, close_hour_file
 from rawseal.zst import seal_compressor
@@ -305,7 +306,7 @@ def test_concurrent_flush_and_rollover_preserve_order(
     clk = FakeClock(T0)
     entered_fsync = threading.Event()
     release_fsync = threading.Event()
-    orig_fsync = os.fsync
+    orig_fsync = writer_module.full_fsync
     pause_once = [True]
 
     def slow_first_fsync(fd: int) -> None:
@@ -317,7 +318,8 @@ def test_concurrent_flush_and_rollover_preserve_order(
 
     with RawWriter(raw_dir, state_dir, clock=clk, seq_block=100) as w:
         w.append("telemetry", "s1", {"n": 1})
-        monkeypatch.setattr(os, "fsync", slow_first_fsync)
+        # Patch the writer's sync helper, not os.fsync: on macOS it uses F_FULLFSYNC.
+        monkeypatch.setattr(writer_module, "full_fsync", slow_first_fsync)
 
         errors: list[BaseException] = []
 
@@ -780,6 +782,26 @@ def test_lock_files_rejects_symlinks(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# writer refuses a symlinked hour part file and writes nothing through it
+# ---------------------------------------------------------------------------
+
+
+def test_writer_rejects_symlinked_part_file(tmp_path: Path) -> None:
+    """A symlinked .jsonl.part is refused and the symlink target is left untouched."""
+    raw_dir, state_dir = tmp_path / "raw", tmp_path / "state"
+    victim = tmp_path / "victim.jsonl"
+    victim.write_bytes(b"do not touch\n")
+    clk = FakeClock(T0)
+    with RawWriter(raw_dir, state_dir, clock=clk) as w:
+        fid = RawFileId("2026-01-15", "00", "telemetry", "s1")
+        fid.dir(raw_dir).mkdir(parents=True)
+        fid.part_path(raw_dir).symlink_to(victim)
+        with pytest.raises(OSError, match="symlink"):
+            w.append("telemetry", "s1", {"n": 1})
+    assert victim.read_bytes() == b"do not touch\n"
+
+
+# ---------------------------------------------------------------------------
 # CLI cat and tail handle BrokenPipeError cleanly (exit 0, silent stderr)
 # ---------------------------------------------------------------------------
 
@@ -871,12 +893,12 @@ def test_cli_verify_supports_raw_dir_and_rejects_missing_or_empty_store(
 
 
 # ---------------------------------------------------------------------------
-# _last_line() and _first_last() handle leading/trailing blank lines
+# Recovery and sealing handle leading/trailing blank lines
 # ---------------------------------------------------------------------------
 
 
-def test_last_line_and_first_last_skip_blank_lines(tmp_path: Path) -> None:
-    """Trailing/leading blank lines do not break recovery _last_line() or sealer _first_last()."""
+def test_recovery_and_sealing_skip_blank_lines(tmp_path: Path) -> None:
+    """Blank lines do not change the recovered bounds or sealed event count."""
     raw_dir = tmp_path / "raw"
     fid = RawFileId("2026-01-15", "00", "telemetry", "s1")
     fid.dir(raw_dir).mkdir(parents=True)
@@ -889,12 +911,11 @@ def test_last_line_and_first_last_skip_blank_lines(tmp_path: Path) -> None:
     assert rep.max_seq == 500
     assert rep.max_t == T0
 
-    leading_blank = tmp_path / "leading.jsonl"
-    leading_blank.write_bytes(b"\n\n" + encode(ev) + b"\n")
-    first, last = _first_last(leading_blank)
-    expected = encode(ev).rstrip(b"\n")
-    assert first == expected
-    assert last == expected
+    fid.closed_path(raw_dir).write_bytes(b"\n\n" + encode(ev) + b"\n")
+    meta = seal_file(raw_dir, fid, level=1, window_log=20)
+    assert meta["lines"] == 1
+    assert (meta["first_seq"], meta["last_seq"]) == (ev.seq, ev.seq)
+    assert (meta["first_t"], meta["last_t"]) == (ev.t, ev.t)
 
 
 # ---------------------------------------------------------------------------

@@ -30,25 +30,35 @@ Because `t` never decreases along `seq`:
 
 ### 3. Per-store locking, closed-hour immutability, and startup repair
 
-`RawWriter` acquires an exclusive non-blocking `fcntl.flock` on `state/writer.lock` before inspecting or modifying any files (and releases the lock and any opened file descriptors if initialization fails). Once `close()` is called, the writer marks itself closed and rejects any subsequent `append()`, `flush()`, `flush_async()`, or `close_all()` with `ValueError`.
+`RawWriter` acquires exclusive non-blocking `fcntl.flock` locks on `raw/.writer.lock` and `state/writer.lock` before inspecting or modifying any files (and releases the lock and any opened file descriptors if initialization fails). Once `close()` is called, the writer marks itself closed and rejects any subsequent `append()`, `flush()`, `flush_async()`, or `close_all()` with `ValueError`.
 
-Closed and sealed hours are immutable: `_HourFile` / `_file_for_id()` refuse to open `HH.jsonl.part` if `HH.jsonl` or `HH.jsonl.zst` already exists for that `(stream, key, day, hour)`, and `close_hour_file()` uses `os.link` + `os.unlink` so it never overwrites an existing `HH.jsonl`. `RawWriter.append()` validates timestamps, payload JSON serialization, and target hour availability before advancing `SeqAllocator` or `t_floor`, so a rejected event never leaks a sequence number or poisons `t_floor`.
+Closed and sealed hours are immutable: `_HourFile` / `_file_for_id()` refuse to open `HH.jsonl.part` if `HH.jsonl` or `HH.jsonl.zst` already exists for that `(stream, key, day, hour)`, and `close_hour_file()` uses `os.link` + `os.unlink` so it never overwrites an existing `HH.jsonl`. `RawWriter.append()` validates timestamps, payload JSON serialization, and target hour availability before advancing `SeqAllocator` or `t_floor`, so a rejected event never leaks a sequence number or poisons `t_floor`. An explicit `t` more than `max_future_ms` (one hour by default) ahead of the clock is also rejected before anything changes: since `t` never decreases, one far-future timestamp would otherwise pin every later event to it.
+
+After a write or sync failure the writer is unusable; `close()` still releases its handles and locks, and then raises `ValueError` because events buffered since the last good flush were not written. Leaving a `with RawWriter(...)` block on an exception does not replace that exception with this one.
+
+Data and directory syncs go through `full_fsync()`, which uses `F_FULLFSYNC` where the platform has it (macOS, where plain `fsync` can leave data in the drive's cache) and falls back to `fsync`.
 
 On startup, `recover_parts()` scans leftover `.jsonl.part` files:
 
-1. Any trailing incomplete line (bytes after the final `\n`) is truncated and `fsync`'d using backward chunk scanning (handling lines of arbitrary length and skipping trailing blank lines).
-2. High-water `max_seq` and `max_t` are recovered from repaired `.part` files and the most recent closed/sealed days.
+1. Any trailing incomplete line (bytes after the final `\n`) is truncated and `fsync`'d using backward chunk scanning (handling lines of arbitrary length and skipping trailing blank lines). The file is opened with `O_NOFOLLOW`, made writable through that handle, and truncated with `ftruncate` on a second handle checked to be the same inode. Before a `.part` file is renamed, linked, or removed in step 3, its name is checked to still point at that inode.
+   With a usable `flushed.json` and the default `unflushed="trim"`, whole trailing lines whose `seq` is above the marker's `seq` are then cut too (read backwards from the end, since lines in one hour file are in `seq` order). They reached the disk, but no flush confirmed them, and a crash in the middle of a flush can leave some of them without lines of other keys that came before them. With `unflushed="keep"` they stay, and `[marker seq + 1, recovered max seq]` is added to `raw/.crash_gaps.json` instead.
+   Before that, the bytes past each file's confirmed size (`file_ends` in `flushed.json`) are parsed line by line, and the file is cut before the first line that cannot be read. File systems can leave zero-filled or stale blocks there after a power cut, and those may end in `\n`. A file of the marker's hour that `file_ends` does not list, or of a later hour, has a confirmed size of 0. For an earlier hour, or a marker without `file_ends`, the size is unknown and nothing is cut. An unreadable line that was confirmed, or may have been, raises `DamagedRecord` with the file and line number.
+2. High-water `max_seq` and `max_t` are recovered from repaired `.part` files and the newest two days of closed/sealed files (see "Failure and publication boundaries" for what this means when the state directory is lost).
 3. Each `.part` file is resolved deterministically:
    - `deleted-empty`: empty after truncation -> unlinked.
    - `reopened`: belongs to the current (or future) hour and no closed/sealed file exists -> reopened in `_files` so it will still close automatically when the hour ends, even if no new events arrive for that stream.
-   - `orphaned`: a closed or sealed file already exists for the same hour -> renamed to `.jsonl.part.orphan` for inspection.
-   - `closed`: belongs to a past hour -> `chmod 0444`, linked to `.jsonl` without overwriting, `.part` unlinked, and parent directory `fsync`'d.
+   - `orphaned`: a closed or sealed file with other content already exists for the same hour -> renamed to `.jsonl.part.orphan` for inspection.
+   - `closed`: belongs to a past hour -> `chmod 0444`, linked to `.jsonl` without overwriting, `.part` unlinked, and parent directory `fsync`'d. After a crash between the link and the unlink, the leftover `.part` name is only unlinked. If a sealer has archived the `.jsonl` in the meantime, this happens once the bytes of the `.part` file and of the archive match `seal.json`.
 
 ### 4. Durable flush horizon (`state/flushed.json`)
 
 `flush()`, `flush_async()`, `close_all()`, and `close()` serialize buffer snapshot (`_take`) and disk writes (`_write_locked`) under a single `_flush_lock` (always acquired before the short buffer `_lock`), so concurrent flushes cannot reorder events, regress `flushed.json`, or race on hour rollover.
 
-Buffered lines are written to open `.jsonl.part` descriptors with `os.write` and flushed to disk with `os.fsync`. Only after every file in the flush batch is durable (and past-hour files are moved to `.jsonl`) does the writer atomically update `state/flushed.json` (via a unique temp file + `fsync` + `os.replace` + `fsync_dir`), advancing `flushed_seq` strictly monotonically.
+Buffered lines are written to open `.jsonl.part` descriptors with `os.write` and flushed to disk with `os.fsync`. Only after every file in the flush batch is durable does the writer atomically update `state/flushed.json` (via a unique temp file + `fsync` + `os.replace` + `fsync_dir`), advancing `flushed_seq` strictly monotonically. Past-hour files are moved to `.jsonl` only after that, so a closed or sealed file never holds lines past the horizon; after a crash those lines can only be in open `.part` files, where startup repair (section 3) finds them.
+
+If `flushed.json` exists but cannot be used (not JSON, not an object, or no integer `seq`), the writer recovers from the archive files as it would without a marker, logs a warning, and records the reason in `RawWriter.recovery.marker_error`.
+
+`iter_events(..., state_dir=...)` and `rawseal cat` (which uses `<store>/state` unless `--include-unflushed` is given) read open `.jsonl.part` files only up to the marker's `seq`, so they leave out lines a running writer has written but not yet confirmed. Closed and sealed files are always read in full. `cat` warns and reads open files in full when there is no usable marker.
 
 `TailReader.poll()` reads `flushed.json` **before** scanning directories. The marker includes committed byte positions for files in its UTC hour, so a live reader stops before uncommitted bytes. With older markers containing only sequence and time, the reader probes complete lines and keeps only positions and events through the recorded sequence. Each live file resumes from its last complete, durable line after a failed flush or writer restart.
 
@@ -68,9 +78,12 @@ For each closed `HH.jsonl` file:
 6. Call `lock_files()`, which opens files and parent directories with `O_NOFOLLOW` (refusing symlinks) to apply `0444` and optional `Ownership` handoff with sticky bit (`01775`) on stream, key, and day directories.
 7. Confirm `HH.jsonl.zst` still has the exact `(dev, ino, size)` from step 4 before unlinking `HH.jsonl` and calling `fsync_dir`.
 
+Compression uses a window of at most 128 MiB (`window_log` 10 to 27), and every reader refuses a frame that needs a larger window. Archives sealed by older versions with a larger custom `window_log` need `zstd -d --long=N` or `rawseal.zst.decompressor(max_window_size=...)` to read.
+
 If a crash occurs at any step, the next `seal_pending()` call repairs it:
 - Leftover `.tmp` files (both legacy `*.tmp` and unique `*.<rand>.tmp`) are removed.
 - If `.jsonl`, `.jsonl.zst`, and `.seal.json` all exist and match both content and compressed hashes, the redundant `.jsonl` is unlinked; if they differ, both are kept and an error is reported.
+- If `.seal.json` cannot be parsed or lacks its sizes and hashes while `.jsonl` is still present, the sealed copy and `.seal.json` are removed and the hour is sealed again from `.jsonl`, reported once as a repair.
 - If `.jsonl` and `.jsonl.zst` exist without `.seal.json`, the unverified `.jsonl.zst` is removed and sealing is redone from `.jsonl`.
 
 ### 6. Streaming readers (`rawseal/reader.py`)
@@ -83,11 +96,12 @@ If a crash occurs at any step, the next `seal_pending()` call repairs it:
 `build_manifest()` validates `day` strictly as a calendar `YYYY-MM-DD`, refuses to persist a manifest with a `streams` filter (`write=True` requires full-store scope; use `write=False` / `--dry-run` for filtered inspection), refuses to overwrite an existing day (`FileExistsError`), refuses to backfill an earlier UTC day after a later day's manifest already exists (`ValueError`), and refuses to run (`NotReady`) while any `.part`, `.jsonl`, or `.tmp` file exists for the target UTC day. It then:
 
 1. Verifies every `.jsonl.zst` matches its `.seal.json` compressed digest and byte size.
-2. Links `prev` to the latest earlier manifest's `day` and SHA-256 digest (and carries `prev_seq`/`prev_t` across consecutive calendar days).
+2. Links `prev` to the latest earlier manifest's `day` and SHA-256 digest, and continues the `seq` and `t` checks from that manifest's last values, even when days without data lie in between. An earlier day after that manifest that has archive files but no manifest is listed as a problem, and a final manifest is refused while one exists, because a later manifest would leave it outside the chain for good.
 3. Performs a single hourly merged streaming pass over all sealed files to verify:
    - every non-empty line parses as a valid JSON object with integer `seq` and `t`,
    - actual decompressed `lines`, `content_bytes`, `content_sha256`, `first_seq`, `last_seq`, `first_t`, and `last_t` match `.seal.json` (recording verified values in manifest entries and flagging mismatches as problems),
-   - zero duplicate `seq`, zero out-of-order `seq`, zero unexpected `missing_seq` gaps (allowing gaps only at configured restart events),
+   - zero duplicate `seq`, zero out-of-order `seq`, zero unexpected `missing_seq` gaps (allowing gaps only at configured restart events, reported as `restart_skips`, and inside ranges recorded in `raw/.crash_gaps.json`, reported as `crash_skips`),
+   - recorder downtime: for each restart event, `downtime` records the time from the last event before it (on this day or in the previous manifest) to the restart itself, and `downtime_ms` adds them up. Downtime does not make a day incomplete, because nothing was lost from what was recorded, but it shows when nothing was being recorded,
    - zero backward `t` jumps and all timestamps inside the UTC day,
    - presence of any caller-configured `required_streams` in every active hour (an empty day with non-empty `required_streams` is marked `complete=False`; an empty day without `required_streams` produces a valid 0-file manifest),
    - per-stream volume metrics (`events_per_s_avg`, `peak_hour`, `p99`, `max`, compression ratio).
@@ -97,7 +111,9 @@ If a crash occurs at any step, the next `seal_pending()` call repairs it:
 
 ## Failure and publication boundaries
 
-A write or sync failure poisons the writer instance. Close it before reopening and recovering
+A write or sync failure poisons the writer instance. If the allocator returns a different sequence
+number from the one encoded in an event, `append()` raises `RuntimeError` before buffering it and
+also marks the writer as failed. Close the writer before reopening and recovering
 the durable on-disk state. The shutdown gate excludes racing appends from the final flush, and
 retiring hours remain tracked until both data and directory transitions are durable.
 
@@ -105,8 +121,21 @@ Final manifest publication requires the UTC day to have ended. A final manifest 
 publication against new hour files, rechecks inventory, and places a durable day fence before
 creating the manifest and digest exclusively. If publication stops between those files, rebuilding
 with the original settings revalidates the snapshot before creating the missing digest.
-A provisional manifest has a separate filename and does not fence the day. Verification
-reports checksum integrity and inventory completeness separately.
+A provisional manifest has a separate filename and does not fence the day. Each provisional
+build replaces the earlier snapshot and its digest, so it can be rebuilt as the day grows.
+Verification reports checksum integrity and inventory completeness separately.
+
+The chain proves that no manifest before the newest one was changed or removed. It cannot show
+that the newest manifest itself was removed, because the remaining chain is still valid. To detect
+that, keep the newest digest (`manifests/{DAY}.json.sha256`) somewhere outside the store each day,
+for example in a commit, a log on another host or a timestamping service, and compare it with
+`rawseal manifest --list` and `rawseal verify`.
+
+The writer's sequence floor comes from `state/seq_hwm`, `state/flushed.json` and the archive files.
+Of the archive files, only leftover `.part` files and the newest two days of closed and sealed
+files are read. If the state directory is lost and the newest archive data is older than that, the
+floor can be lower than numbers already used; keep the state directory with the archive, or start
+a fresh store.
 
 Archive readers, writers, sealers, and manifest scans use a configurable byte limit per JSON
 record. Batch readers re-resolve an hour whose path disappears before the first record is

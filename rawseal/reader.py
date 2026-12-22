@@ -13,6 +13,7 @@ merge the files of one hour by ``seq`` and then advance to the next hour.
 from __future__ import annotations
 
 import heapq
+import json
 import os
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -34,6 +35,8 @@ from .paths import (
 )
 from .record import (
     DEFAULT_MAX_RECORD_BYTES,
+    DamagedFile,
+    DamagedRecord,
     RawEvent,
     decode,
     seq_t,
@@ -41,7 +44,7 @@ from .record import (
     validate_record_limit,
 )
 from .timeutil import day_str, hour_str, is_valid_day
-from .writer import MARKER_NAME, read_marker
+from .writer import MARKER_NAME, check_marker, read_marker
 from .zst import decompressor
 
 _CHUNK = 1 << 20
@@ -53,25 +56,59 @@ def iter_lines(
     path: Path, state: str, *, max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
 ) -> Iterator[bytes]:
     """Yield bounded complete lines from an hour file in any readable state."""
+    yield from (
+        line for _number, line in _iter_numbered_lines(path, state, max_record_bytes=max_record_bytes)
+    )
+
+
+def _iter_numbered_lines(
+    path: Path, state: str, *, max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
+    include_blank: bool = False,
+) -> Iterator[tuple[int, bytes]]:
+    """Yield complete lines and their physical line numbers, skipping blanks by default."""
     validate_record_limit(max_record_bytes)
     path = Path(path)
     with open(path, "rb") as fh:
         if state == SEALED:
             with decompressor().stream_reader(fh, read_across_frames=True, closefd=False) as reader:
-                yield from _iter_chunks(reader, path, max_record_bytes, require_newline=True)
+                chunks = _iter_chunks(
+                    reader, path, max_record_bytes, require_newline=True, keep_blank=True
+                )
+                yield from _numbered(chunks, include_blank=include_blank)
         else:
-            yield from _iter_chunks(fh, path, max_record_bytes, require_newline=state == CLOSED)
+            chunks = _iter_chunks(
+                fh, path, max_record_bytes, require_newline=state == CLOSED, keep_blank=True
+            )
+            yield from _numbered(chunks, include_blank=include_blank)
+
+
+def _numbered(lines: Iterator[bytes], *, include_blank: bool = False) -> Iterator[tuple[int, bytes]]:
+    for line_number, line in enumerate(lines, start=1):
+        if include_blank or line:
+            yield line_number, line
 
 
 def _iter_chunks(
-    fh: BinaryIO, path: Path, limit: int, *, require_newline: bool,
+    fh: BinaryIO, path: Path, limit: int, *, require_newline: bool, keep_blank: bool = False,
 ) -> Iterator[bytes]:
     rest = b""
     while chunk := fh.read(_CHUNK):
         lines, rest = split_record_chunk(rest, chunk, limit, path)
-        yield from (line for line in lines if line)
+        yield from lines if keep_blank else (line for line in lines if line)
     if rest and require_newline:
-        raise ValueError(f"{path}: file does not end with a newline")
+        raise DamagedFile(f"{path}: file does not end with a newline")
+
+
+def _decode_record(
+    line: bytes, *, stream: str, key: str, path: Path, line_number: int,
+) -> RawEvent:
+    """Decode one complete line, naming the file and physical line on failure."""
+    try:
+        return decode(line, stream=stream, key=key)
+    except json.JSONDecodeError:
+        raise DamagedRecord(path, line_number, "not valid JSON") from None
+    except ValueError as exc:
+        raise DamagedRecord(path, line_number, str(exc)) from exc
 
 
 def iter_file(
@@ -87,9 +124,16 @@ def iter_file(
     for candidate, state in paths:
         emitted = False
         try:
-            for line in iter_lines(candidate, state, max_record_bytes=max_record_bytes):
+            lines = _iter_numbered_lines(candidate, state, max_record_bytes=max_record_bytes)
+            for line_number, line in lines:
                 emitted = True
-                yield decode(line, stream=fid.stream, key=fid.key)
+                yield _decode_record(
+                    line,
+                    stream=fid.stream,
+                    key=fid.key,
+                    path=candidate,
+                    line_number=line_number,
+                )
             return
         except FileNotFoundError as exc:
             if emitted:
@@ -151,9 +195,27 @@ def iter_events(
     *,
     include_all_key: bool = False,
     max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
+    state_dir: Path | None = None,
 ) -> Iterator[RawEvent]:
-    """Yield events with ``start_ms <= t < end_ms`` (unbounded if ``end_ms`` is ``None``)."""
+    """Yield events with ``start_ms <= t < end_ms`` (unbounded if ``end_ms`` is ``None``).
+
+    With ``state_dir``, lines in open ``.jsonl.part`` files are read only up to the durable
+    flush horizon in ``state_dir/flushed.json``: lines a running writer has written but not
+    yet confirmed are left out, so two reads of a live archive agree on what they share.
+    Closed and sealed files are always read in full. Without ``state_dir`` every complete
+    line is read, which is right for an archive no writer is using.
+    """
     validate_record_limit(max_record_bytes)
+    horizon: int | None = None
+    if state_dir is not None:
+        marker_path = Path(state_dir) / MARKER_NAME
+        marker, problem = check_marker(marker_path)
+        if problem is not None or not marker:
+            raise ValueError(
+                f"no usable flush marker at {marker_path} ({problem or 'missing'}); "
+                "pass state_dir=None to read open files in full"
+            )
+        horizon = marker["seq"]
     for _hk, files in files_by_hour(
         raw_dir,
         start_ms,
@@ -163,11 +225,21 @@ def iter_events(
         include_all_key=include_all_key,
     ):
         iters = [
-            iter_file(fid, path, state, max_record_bytes=max_record_bytes) for fid, path, state in files
+            _below(iter_file(fid, path, state, max_record_bytes=max_record_bytes), horizon)
+            if horizon is not None and state == PART
+            else iter_file(fid, path, state, max_record_bytes=max_record_bytes)
+            for fid, path, state in files
         ]
         for ev in heapq.merge(*iters, key=lambda event: event.seq):
             if ev.t >= start_ms and (end_ms is None or ev.t < end_ms):
                 yield ev
+
+
+def _below(events: Iterator[RawEvent], horizon: int) -> Iterator[RawEvent]:
+    for ev in events:
+        if ev.seq > horizon:
+            return
+        yield ev
 
 
 class _TailFile:
@@ -186,7 +258,9 @@ class _TailFile:
         self._zst_fh: BinaryIO | None = None
         self._zst_reader: Any = None
         self.state: str | None = None
+        self.path: Path | None = None
         self.offset = 0
+        self.line_number = 0
         self.rest = b""
         self.events: deque[RawEvent] = deque()
         self.finished = False
@@ -204,19 +278,35 @@ class _TailFile:
                     self._zst_fh = fh
                     self._zst_reader = reader
                     self.state = SEALED
+                    self.path = path
                     return True
                 self.fd = os.open(path, os.O_RDONLY)
                 self.state = state
+                self.path = path
                 return True
             except FileNotFoundError:
                 continue
         return False
 
+    def _current_path(self) -> Path:
+        assert self.path is not None
+        return self.path
+
     def _take_lines(self, data: bytes) -> None:
-        lines, self.rest = split_record_chunk(self.rest, data, self.max_record_bytes, self.fid)
+        path = self._current_path()
+        lines, self.rest = split_record_chunk(self.rest, data, self.max_record_bytes, path)
         for line in lines:
+            self.line_number += 1
             if line:
-                self.events.append(decode(line, stream=self.fid.stream, key=self.fid.key))
+                self.events.append(
+                    _decode_record(
+                        line,
+                        stream=self.fid.stream,
+                        key=self.fid.key,
+                        path=path,
+                        line_number=self.line_number,
+                    )
+                )
 
     def close(self) -> None:
         """Close any open file descriptor or zstd streaming reader."""
@@ -247,6 +337,7 @@ class _TailFile:
         if self.state is None and not self._open():
             self.finished = True
             return
+        path = self._current_path()
 
         end = None
         if file_ends is not None:
@@ -265,7 +356,7 @@ class _TailFile:
                         # marker. Only probe EOF once the entire frame is durable.
                         if read_json_dict(self.seal_meta).get("content_bytes") == self.offset:
                             if self.rest or self._zst_reader.read(1):
-                                raise ValueError(f"{self.fid}: sealed file disagrees with its metadata")
+                                raise DamagedFile(f"{path}: sealed file disagrees with its metadata")
                             self.finished = True
                             self.close()
                         break
@@ -273,7 +364,7 @@ class _TailFile:
                 if not chunk:
                     if self.rest:
                         self.close()
-                        raise ValueError(f"{self.fid}: sealed file does not end with a newline")
+                        raise DamagedFile(f"{path}: file does not end with a newline")
                     self.finished = True
                     self.close()
                     break
@@ -297,26 +388,48 @@ class _TailFile:
                 break
             cursor += len(data)
             budget -= len(data)
-            lines, pending = split_record_chunk(pending, data, self.max_record_bytes, self.fid)
+            lines, pending = split_record_chunk(pending, data, self.max_record_bytes, path)
             for line in lines:
+                line_number = self.line_number + 1
                 if line:
                     # Legacy markers lack byte bounds. Probe the sequence without
                     # advancing the committed position or buffering the event.
-                    if end is None and seq_t(line)[0] > horizon:
-                        return
-                    self.events.append(decode(line, stream=self.fid.stream, key=self.fid.key))
+                    if end is None:
+                        try:
+                            first_seq = seq_t(line)[0]
+                        except json.JSONDecodeError:
+                            raise DamagedRecord(path, line_number, "not valid JSON") from None
+                        except ValueError as exc:
+                            raise DamagedRecord(path, line_number, str(exc)) from exc
+                        if first_seq > horizon:
+                            return
+                    self.events.append(
+                        _decode_record(
+                            line,
+                            stream=self.fid.stream,
+                            key=self.fid.key,
+                            path=path,
+                            line_number=line_number,
+                        )
+                    )
                 self.offset += len(line) + 1
+                self.line_number = line_number
         if is_closed and cursor >= size:
             if pending:
                 self.close()
-                raise ValueError(f"{self.fid}: closed file does not end with a newline")
+                raise DamagedFile(f"{path}: file does not end with a newline")
             if self.state == CLOSED or self.offset:
                 self.finished = True
                 self.close()
 
 
 class TailReader:
-    """Follows a rawseal archive from ``start_ms`` (inclusive) in exact global ``seq`` order."""
+    """Follows a rawseal archive from ``start_ms`` (inclusive) in exact global ``seq`` order.
+
+    A ``TailReader`` keeps open file handles and read positions and takes no locks of its
+    own: use each instance from one thread at a time. Several readers, in any threads or
+    processes, can follow the same archive side by side.
+    """
 
     def __init__(
         self,
@@ -471,10 +584,12 @@ class TailReader:
 def count_lines_bytes(
     path: Path, state: str, *, max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
 ) -> tuple[int, int]:
-    """Return ``(line_count, uncompressed_bytes)`` for an hour file in ``state``."""
+    """Count complete lines and bytes, including blank lines in open part files."""
     lines = 0
     size = 0
-    for line in iter_lines(path, state, max_record_bytes=max_record_bytes):
+    for _, line in _iter_numbered_lines(
+        path, state, max_record_bytes=max_record_bytes, include_blank=state == PART,
+    ):
         lines += 1
         size += len(line) + 1
     return lines, size

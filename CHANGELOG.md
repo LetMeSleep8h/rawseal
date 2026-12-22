@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+## 0.4.0 (2026-12-22)
+
+Restarts after a crash or a power cut are safer, and daily manifests show gaps they used to hide. After a crash in the middle of a flush, lines that no flush confirmed are now cut by default; pass `unflushed="keep"` to keep them.
+
+- Added `RawWriter(unflushed="trim" | "keep")`. After a crash in the middle of a flush, lines past `state/flushed.json` are cut by default, so the day stays complete. With `"keep"` they stay and daily manifests report the holes as `crash_skips`.
+- After a power cut, `RawWriter` cuts unreadable bytes past the last confirmed flush instead of refusing to start, and reports them in `recovery.files[].damaged_bytes`. Damage to a confirmed line raises `DamagedRecord` with the file and line.
+- The sealer now hashes the compressed file through the same handle that wrote and verified it, and checks that the renamed file is still that file before it writes `seal.json` and before it removes the closed copy, instead of reading the path again after the rename.
+- `rawseal seal --adopt-orphans` (`seal_pending(adopt_orphans=True)`) deals with leftovers that were reported on every pass: a sealed file whose `seal.json` is gone gets a new `seal.json` computed from the sealed file (marked `"adopted": true`, because no closed copy is left to compare it with), and a `seal.json` whose sealed file and closed copy are both gone is renamed to `HH.seal.json.lost` so the day can be published. Without the flag, the errors now say what happened and what to do.
+- A provisional manifest can be built again on a live day. Each build replaces the earlier snapshot and its digest. Before, a second build failed once any new event had arrived.
+- Sequence and time continuity are checked against the newest earlier manifest, not only one for exactly the day before. A day with no data in between no longer hides a sequence gap.
+- Manifests report recorder downtime: `completeness.downtime` lists, for each writer start, the time from the last event before it to the start itself, and `completeness.downtime_ms` adds them up. A restart still counts as complete, but the hours with nothing recorded are now visible.
+- A manifest lists an earlier day that has archive files but no manifest as a problem, and a final manifest is refused while such a day lies between it and the previous manifest, because that day could never join the chain afterwards.
+- The docs now say that the manifest chain needs an outside record of its newest digest to detect a deleted latest day, and that the writer's sequence floor reads only the newest two days of archive files when the state directory is lost.
+- `rawseal seal`, `seal_compressor()` and `seal_pending()` reject a compression level that zstd would silently clamp, instead of recording a setting that was not used.
+- `count_lines_bytes()` counts complete blank lines in open part files. It still ignores an unfinished last line, and event readers still skip blank lines.
+- CI pins every GitHub Action to a commit, checks out without saved credentials, lints the workflows with zizmor and reports test coverage.
+
+## 0.3.1 (2026-12-20)
+
+- The CLI prints a one-line error for filesystem failures instead of a traceback. `tail --poll-interval` now requires a finite, positive value.
+
+## 0.3.0 (2026-12-18)
+
+This release also contains the changes listed for 0.2.1, which was prepared but never published to PyPI. Read the notes on zstd windows and future timestamps before upgrading.
+
+- `RawWriter.append()` now detects a sequence allocation mismatch even under `python -O`. It raises `RuntimeError` and stops the writer before buffering a mismatched record.
+- `rawseal cat` no longer prints a traceback when an archive file contains a damaged line. It prints the good lines before it, then one error line on stderr naming the file and line number (for example `error: store/raw/telemetry/sensor-01/2026-01-15/01.jsonl line 84: not valid JSON`) and exits non-zero. Readers raise the new `DamagedRecord` error, which carries the source path and line number.
+- A `seal.json` that cannot be read while the closed `.jsonl` is still present is now repaired once by sealing the hour again from the closed file. Before, every seal pass reported "sealed content differs from closed file".
+- Startup recovery opens leftover `.part` files without following symlinks, truncates them through checked file handles instead of by path, and checks that each name still points at the same file before renaming or removing it.
+- `RawWriter.append(..., t=...)` refuses a `t` more than one hour ahead of the clock (`max_future_ms=`, `None` turns the check off). Receive time never goes back, so one far-future timestamp used to pin every later event to it.
+- `RawWriter.close()` after a failed write now releases its locks and raises `ValueError`, because events buffered since the last good flush were not written. Leaving a `with` block on another exception does not hide that exception.
+- An unreadable `state/flushed.json` is reported (`RawWriter.recovery.marker_error` and a log warning) instead of being treated as absent without a word. `check_marker()` reports what is wrong with a marker file.
+- `iter_events(..., state_dir=...)` reads open `.jsonl.part` files only up to the flush marker. `rawseal cat` does this by default with `<store>/state` (`--state-dir`); `--include-unflushed` reads every complete line, as before.
+- Zstandard windows are limited to 128 MiB on both sides: `seal --window-log` takes 10 to 27, and readers refuse frames that need a larger window. Files sealed by earlier versions with a custom `window_log` above 27 need `zstd -d --long=N` or `rawseal.zst.decompressor(max_window_size=...)`.
+- On macOS, syncs use `F_FULLFSYNC`, falling back to `fsync` where the file system refuses it.
+- `TailReader` is documented as one instance per thread.
+- The hour part file `HH.jsonl.part` is opened with `O_NOFOLLOW`, so the writer no longer follows a symlink planted at its path.
+- `parse_time_ms` accepts only ASCII digits for millisecond timestamps, so `"1_000"`, `"+5"` and other Unicode digits are refused. ISO times and day and hour names are computed with integer arithmetic, so far-future values keep millisecond precision.
+- The sealer takes the raw byte count from the open file it compresses instead of from the path.
+- `oldest_pending_age_ms` picks the oldest pending hour by UTC day and hour.
+- The package ships a `py.typed` marker, so type checkers use rawseal's inline annotations.
+- Removed the unused private `_first_last` sealer helper.
+- Docs and tests: the README shows the per-day publication lock file name, SECURITY.md names the supported series and links private reporting, the macOS CI job runs on an Intel runner, and new tests cover record boundaries across chunked reads, tail polling, seal lock contention and invalid `cat` arguments.
+- Project files: issue forms, a pull request template, a governance document, a current status section in the roadmap, a pinned PyPI publish action, a weekly Dependabot check for GitHub Actions and a CONTRIBUTORS.md file.
+- `verify --expect-low-volume YYYY-MM-DD` (repeatable, used with `--min-volume-ratio`) marks a day known to be quiet, such as a holiday or a short trading session. That day is not compared, and it is left out of other days' baselines, which reach further back for ordinary days. `verify_volume()` takes the same list as `expected_low_days`. Suggested by a reader of the launch article.
+- A second `RawWriter` on the same raw directory is now refused even when it uses a different state directory. Before, only the state directory was locked, so two writers could share one raw directory and the second could cut the first writer's open part files and reuse its sequence numbers. The raw directory now has its own lock file, `.writer.lock`.
+- `seal_pending` now redoes a sealed hour whose `.jsonl.zst` is damaged when the closed `.jsonl` copy is still there and matches the content hash in `seal.json`. Before, it reported the two files as different and kept both, so the hour never got a good sealed copy.
+- `verify --min-volume-ratio`: baseline days on which a stream had 0 lines are left out of its median, so a run of empty days no longer turns the check off for that stream. A baseline manifest that cannot be read is now reported instead of being skipped quietly. A stream with no earlier lines is not compared, as before, and this is now documented.
+- `verify --min-volume-ratio` reads each baseline manifest once per run instead of once per checked day; checking 1,000 days drops from seconds to well under a second. `verify_volume()` takes optional `days` and `cache` arguments for the same speed-up.
+
 ## 0.2.0 (2026-12-16)
 
 - `rawseal verify --min-volume-ratio R [--baseline-days N]` reports a day as incomplete when a stream has fewer than `R` times its median line count over the previous `N` manifest days (default 7). This catches a day with no sequence gaps that is still much thinner than usual. Off by default; also available as `verify_volume()`. Suggested by a reader of the launch article.

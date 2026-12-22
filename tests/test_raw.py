@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,10 +37,9 @@ from rawseal.paths import (
     validate_stream,
 )
 from rawseal.reader import TailReader, _TailFile, count_lines_bytes, iter_events, iter_lines
-from rawseal.record import RawEvent, control_payload, decode, encode, seq_t
+from rawseal.record import DamagedRecord, RawEvent, control_payload, decode, encode, seq_t
 from rawseal.sealer import (
     SealError,
-    _first_last,
     oldest_pending_age_ms,
     pending_hours,
     seal_file,
@@ -186,8 +186,9 @@ def test_crash_recovery_cuts_partial_line_and_continues_seq(
     with open(part, "ab") as fh:  # simulate a torn write
         fh.write(b'{"seq":999,"t":1,"stream":"events","key":"no')
     # Simulate kill -9 (the kernel drops the instance lock when the process dies).
-    assert w._instance is not None
+    assert w._instance is not None and w._raw_instance is not None
     w._instance.close()
+    w._raw_instance.close()
     with RawWriter(tmp_path / "raw", tmp_path / "state", clock, seq_block=4) as w2:
         assert w2.recovery.files[0].action == "reopened"
         assert w2.recovery.files[0].lines_cut == 1
@@ -247,8 +248,9 @@ def test_restart_in_later_hour_closes_old_part(tmp_path: Path, clock: FakeClock)
     w = RawWriter(tmp_path / "raw", tmp_path / "state", clock, seq_block=4)
     w.append("control", ALL, {"event": "tick"})
     w.flush()
-    assert w._instance is not None
+    assert w._instance is not None and w._raw_instance is not None
     w._instance.close()
+    w._raw_instance.close()
     clock.advance(2 * HOUR_MS)
     with RawWriter(tmp_path / "raw", tmp_path / "state", clock, seq_block=4) as w2:
         assert w2.recovery.files[0].action == "closed"
@@ -473,12 +475,12 @@ def test_tail_file_open_order_has_no_duplicate_part(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Fix 2 regression tests: sealer _first_last handles lines > 64 KiB / 1 MiB
+# Sealer metadata for lines larger than the read buffer
 # ---------------------------------------------------------------------------
 
 
-def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeClock) -> None:
-    """Fix 2: sealer._first_last and seal_file handle 2 MiB first, last, and single lines."""
+def test_sealer_handles_2mib_lines_at_file_boundaries(tmp_path: Path, clock: FakeClock) -> None:
+    """Check seal metadata for 2 MiB first, last, and single lines."""
     raw, state, man = tmp_path / "raw", tmp_path / "state", tmp_path / "manifests"
     two_mib = "Z" * (2 * 1024 * 1024)
 
@@ -494,18 +496,6 @@ def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeCloc
         e_last = w.append("large_edges", "k2", {"data": two_mib, "pos": "last"})
         w.close_all()
 
-    # Check _first_last directly on closed files before sealing.
-    f_single = RawFileId("2026-01-15", "00", "large_single", "k1").closed_path(raw)
-    first1, last1 = _first_last(f_single)
-    assert seq_t(first1) == (e_single.seq, e_single.t)
-    assert seq_t(last1) == (e_single.seq, e_single.t)
-    assert len(first1) > 2 * 1024 * 1024
-
-    f_edges = RawFileId("2026-01-15", "00", "large_edges", "k2").closed_path(raw)
-    first2, last2 = _first_last(f_edges)
-    assert seq_t(first2) == (e_first.seq, e_first.t)
-    assert seq_t(last2) == (e_last.seq, e_last.t)
-
     # Seal both files and verify metadata + manifest + round-trip read.
     rep = seal_pending(raw, level=1, window_log=20)
     assert not rep.errors and len(rep.sealed) == 2
@@ -516,12 +506,14 @@ def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeCloc
         e_single.seq,
         1,
     )
+    assert (meta_single["first_t"], meta_single["last_t"]) == (e_single.t, e_single.t)
     meta_edges = read_json(RawFileId("2026-01-15", "00", "large_edges", "k2").seal_meta_path(raw))
     assert (meta_edges["first_seq"], meta_edges["last_seq"], meta_edges["lines"]) == (
         e_first.seq,
         e_last.seq,
         3,
     )
+    assert (meta_edges["first_t"], meta_edges["last_t"]) == (e_first.t, e_last.t)
 
     manifest = build_manifest(raw, man, "2026-01-15", FakeClock(T0 + DAY_MS))
     assert manifest["completeness"]["complete"], manifest["completeness"]
@@ -532,8 +524,9 @@ def test_sealer_handles_2mib_lines_in_first_last(tmp_path: Path, clock: FakeCloc
     with RawWriter(raw, state, clock, seq_block=100) as w2:
         e_rec = w2.append("large_single", "k1", {"data": two_mib})
         w2.flush()
-        assert w2._instance is not None
+        assert w2._instance is not None and w2._raw_instance is not None
         w2._instance.close()
+        w2._raw_instance.close()
     with RawWriter(raw, state, clock, seq_block=100) as w3:
         assert w3.recovery.max_seq >= e_rec.seq
 
@@ -632,6 +625,37 @@ def test_manifest_reports_record_limit_separately(tmp_path: Path, clock: FakeClo
     assert "decompression failed" not in problems[0]
 
 
+def test_seal_uses_size_of_open_file(
+    tmp_path: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = tmp_path / "raw"
+    with RawWriter(raw, tmp_path / "state", clock, seq_block=100) as writer:
+        writer.append("telemetry", "s1", {"v": 1})
+        writer.close_all()
+    fid = RawFileId("2026-01-15", "00", "telemetry", "s1")
+    closed = fid.closed_path(raw)
+    size = closed.stat().st_size
+    getsize = os.path.getsize
+    monkeypatch.setattr(os.path, "getsize", lambda path: size + 1 if path == closed else getsize(path))
+    result = seal_file(raw, fid, level=3, window_log=20, clock=clock)
+    assert result["content_bytes"] == size
+
+
+def test_oldest_pending_age_uses_day_and_hour(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pending = [
+        SimpleNamespace(day="2026-01-16", hour="00", stream="beta"),
+        SimpleNamespace(day="2026-01-15", hour="23", stream="alpha"),
+        SimpleNamespace(day="2026-01-15", hour="21", stream="zeta"),
+        SimpleNamespace(day="2026-01-15", hour="22", stream="delta"),
+    ]
+    monkeypatch.setattr("rawseal.sealer.pending_hours", lambda raw_dir, streams=None: pending)
+
+    assert oldest_pending_age_ms(tmp_path, T0 + DAY_MS + HOUR_MS) == 3 * HOUR_MS
+    assert oldest_pending_age_ms(tmp_path, T0) == 0
+    pending.clear()
+    assert oldest_pending_age_ms(tmp_path, T0) is None
+
+
 def test_sealer_crash_repair_and_status(tmp_path: Path, clock: FakeClock) -> None:
     raw, state = tmp_path / "raw", tmp_path / "state"
     with RawWriter(raw, state, clock, seq_block=100) as w:
@@ -702,3 +726,105 @@ def test_iter_lines_and_fsutil_edge_cases(tmp_path: Path) -> None:
     part = tmp_path / "00.jsonl.part"
     part.write_bytes(b'{"seq":1,"t":1}\n{"seq":2,"t":')
     assert list(iter_lines(part, PART)) == [b'{"seq":1,"t":1}']
+
+
+def test_second_writer_on_the_same_raw_dir_is_refused_with_another_state_dir(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """Two writers must not share a raw directory, even with separate state directories."""
+    raw = tmp_path / "raw"
+    w = RawWriter(raw, tmp_path / "state-a", clock, seq_block=4)
+    w.append("logs", ALL, {"n": 1})
+    w.flush()
+    part_before = sorted(p.read_bytes() for p in raw.rglob("*.part"))
+    with pytest.raises(InstanceLocked):
+        RawWriter(raw, tmp_path / "state-b", clock, seq_block=4)
+    # The refused writer must not have touched the first writer's files or kept a lock.
+    assert sorted(p.read_bytes() for p in raw.rglob("*.part")) == part_before
+    w.append("logs", ALL, {"n": 2})
+    w.close()
+    RawWriter(raw, tmp_path / "state-b", clock, seq_block=4).close()
+
+
+def test_refused_raw_lock_does_not_leave_the_state_lock_held(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    w = RawWriter(tmp_path / "raw-a", tmp_path / "state", clock, seq_block=4)
+    with pytest.raises(InstanceLocked):
+        RawWriter(tmp_path / "raw-a", tmp_path / "state", clock, seq_block=4)
+    w.close()
+    # After a refusal on the state lock, the raw lock of the refused writer is released too.
+    w2 = RawWriter(tmp_path / "raw-b", tmp_path / "state-2", clock, seq_block=4)
+    with pytest.raises(InstanceLocked):
+        RawWriter(tmp_path / "raw-c", tmp_path / "state-2", clock, seq_block=4)
+    RawWriter(tmp_path / "raw-c", tmp_path / "state-3", clock, seq_block=4).close()
+    w2.close()
+
+
+def _sealed_with_closed_copy(tmp_path: Path) -> tuple[Path, RawFileId, bytes, FakeClock]:
+    raw = tmp_path / "raw"
+    clock = FakeClock(T0 + 2 * HOUR_MS)
+    fid = RawFileId("2026-01-15", "00", "telemetry", "s1")
+    fid.dir(raw).mkdir(parents=True)
+    ev = RawEvent(seq=1, t=T0, stream="telemetry", key="s1", payload={"v": 1})
+    fid.closed_path(raw).write_bytes(encode(ev))
+    closed = fid.closed_path(raw).read_bytes()
+    seal_file(raw, fid, level=3, window_log=20, clock=clock)
+    fid.closed_path(raw).write_bytes(closed)  # crash before the closed copy was removed
+    return raw, fid, closed, clock
+
+
+def test_damaged_sealed_copy_is_redone_from_a_matching_closed_file(tmp_path: Path) -> None:
+    raw, fid, closed, clock = _sealed_with_closed_copy(tmp_path)
+    sealed = fid.sealed_path(raw)
+    damaged = sealed.read_bytes()[:-4]
+    sealed.chmod(0o644)
+    sealed.write_bytes(damaged)
+    rep = seal_pending(raw, level=3, window_log=20, clock=clock)
+    assert not rep.errors
+    assert any("damaged sealed copy redone" in r for r in rep.repaired)
+    assert rep.sealed == [fid.rel_sealed()]
+    assert not fid.closed_path(raw).exists()
+    assert count_lines_bytes(sealed, SEALED) == (1, len(closed))
+
+
+def test_closed_file_that_differs_from_seal_meta_keeps_both(tmp_path: Path) -> None:
+    raw, fid, closed, clock = _sealed_with_closed_copy(tmp_path)
+    fid.closed_path(raw).write_bytes(closed.replace(b'"v":1', b'"v":2'))
+    rep = seal_pending(raw, level=3, window_log=20, clock=clock)
+    assert any("both kept" in e for e in rep.errors)
+    assert fid.closed_path(raw).exists() and fid.sealed_path(raw).exists()
+
+
+def test_open_part_counts_blank_lines_without_changing_reader_results(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    raw, state = tmp_path / "raw", tmp_path / "state"
+    fid = RawFileId("2026-01-15", "00", "telemetry", "s1")
+    path = fid.part_path(raw)
+    with RawWriter(raw, state, clock) as writer:
+        first = writer.append("telemetry", "s1", {"n": 1})
+        writer.flush()
+        second = RawEvent(seq=first.seq + 1, t=first.t, stream="telemetry", key="s1", payload={"n": 2})
+        first_line, second_line = encode(first), encode(second)
+        complete = first_line + b"\n" + second_line
+        path.write_bytes(complete + b'{"partial":')
+
+        assert count_lines_bytes(path, PART) == (3, len(complete))
+        assert list(iter_lines(path, PART)) == [first_line[:-1], second_line[:-1]]
+        assert list(iter_events(raw)) == [first, second]
+        assert list(iter_events(raw, state_dir=state)) == [first]
+        with TailReader(raw, state, start_ms=0) as tail:
+            assert tail.poll() == [first]
+
+
+def test_open_part_reports_damaged_record_on_its_physical_line(tmp_path: Path) -> None:
+    raw = tmp_path / "raw"
+    path = RawFileId("2026-01-15", "00", "telemetry", "s1").part_path(raw)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\n\nnot JSON\n")
+
+    with pytest.raises(DamagedRecord) as error:
+        list(iter_events(raw))
+    assert error.value.source == path
+    assert error.value.line_number == 3

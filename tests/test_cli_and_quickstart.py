@@ -8,9 +8,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-from rawseal import __version__
+import pytest
+
+from rawseal import FakeClock, RawEvent, RawWriter, __version__, encode, write_marker
 from rawseal.cli import main as cli_main
+from rawseal.fsutil import single_instance
 from rawseal.paths import SEALED, list_files
+from rawseal.sealer import SEALER_LOCK_NAME
+from rawseal.zst import seal_compressor
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -165,3 +170,259 @@ def test_cli_verify_detects_corruption_and_dry_run_manifest(tmp_path: Path) -> N
 
     # Missing required --day / --list returns exit code 2.
     assert cli_main(["manifest", "--store", str(store)]) == 2
+
+
+def test_cli_cat_reports_damaged_line_without_traceback(tmp_path: Path) -> None:
+    store = tmp_path / "damaged-store"
+    hour_file = store / "raw" / "telemetry" / "sensor-01" / "2026-01-15" / "01.jsonl"
+    hour_file.parent.mkdir(parents=True)
+    good = b"".join(
+        encode(
+            RawEvent(
+                seq=seq,
+                t=1_768_438_800_000 + seq,
+                stream="telemetry",
+                key="sensor-01",
+                payload={"i": seq},
+            )
+        )
+        for seq in (1, 2)
+    )
+    hour_file.write_bytes(good + b"not json\n")
+
+    proc = _run_cmd(
+        [sys.executable, "-m", "rawseal", "cat", "--store", str(store), "--day", "2026-01-15"]
+    )
+
+    assert proc.returncode == 1
+    assert len(proc.stdout.splitlines()) == 2
+    assert str(hour_file) in proc.stderr
+    assert "line 3" in proc.stderr
+    assert "not valid JSON" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def _event_line(seq: int) -> bytes:
+    return encode(
+        RawEvent(
+            seq=seq,
+            t=1_768_438_800_000 + seq,
+            stream="telemetry",
+            key="sensor-01",
+            payload={"i": seq},
+        )
+    )
+
+
+def test_tail_reports_damaged_open_part_line_without_traceback(
+    tmp_path: Path, clock: FakeClock,
+) -> None:
+    store = tmp_path / "damaged-open"
+    with RawWriter(store / "raw", store / "state", clock) as writer:
+        for i in range(3):
+            writer.append("telemetry", "sensor-01", {"i": i})
+        writer.flush()
+    part = next(store.rglob("*.part"))
+    first_line = part.read_bytes().splitlines(keepends=True)[0]
+    part.write_bytes(first_line + b"\nnot json\n")
+
+    proc = _run_cmd([sys.executable, "-m", "rawseal", "tail", "--store", str(store)])
+
+    assert proc.returncode == 1
+    assert proc.stderr == f"error: {part} line 3: not valid JSON\n"
+    assert "Traceback" not in proc.stderr
+
+
+def test_tail_reports_damaged_sealed_line_without_traceback(tmp_path: Path) -> None:
+    store = tmp_path / "damaged-sealed"
+    sealed = store / "raw" / "telemetry" / "sensor-01" / "2026-01-15" / "00.jsonl.zst"
+    sealed.parent.mkdir(parents=True)
+    raw = _event_line(1) + b"\nnot json\n"
+    sealed.write_bytes(seal_compressor(level=3, window_log=20).compress(raw))
+    write_marker(store / "state" / "flushed.json", 1, 1_768_438_800_001)
+
+    proc = _run_cmd([sys.executable, "-m", "rawseal", "tail", "--store", str(store)])
+
+    assert proc.returncode == 1
+    assert proc.stderr == f"error: {sealed} line 3: not valid JSON\n"
+    assert "Traceback" not in proc.stderr
+
+
+@pytest.mark.parametrize("command", ["cat", "tail"])
+@pytest.mark.parametrize("state", ["closed", "sealed"])
+def test_reports_missing_final_newline_without_traceback(
+    tmp_path: Path, command: str, state: str,
+) -> None:
+    store = tmp_path / f"no-newline-{state}"
+    hour_dir = store / "raw" / "telemetry" / "sensor-01" / "2026-01-15"
+    hour_dir.mkdir(parents=True)
+    raw = _event_line(1) + _event_line(2).rstrip(b"\n")
+    if state == "sealed":
+        hour_file = hour_dir / "00.jsonl.zst"
+        hour_file.write_bytes(seal_compressor(level=3, window_log=20).compress(raw))
+    else:
+        hour_file = hour_dir / "00.jsonl"
+        hour_file.write_bytes(raw)
+    write_marker(store / "state" / "flushed.json", 2, 1_768_438_800_002)
+    args = [sys.executable, "-m", "rawseal", command, "--store", str(store)]
+    if command == "cat":
+        args.extend(["--day", "2026-01-15"])
+
+    proc = _run_cmd(args)
+
+    assert proc.returncode == 1
+    assert proc.stderr == f"error: {hour_file}: file does not end with a newline\n"
+    assert "Traceback" not in proc.stderr
+
+
+@pytest.mark.parametrize("follow", [False, True])
+def test_tail_polls_until_limit(
+    tmp_path: Path, clock: FakeClock, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    follow: bool,
+) -> None:
+    """A limit spanning several polls stops follow mode without an idle wait."""
+    with RawWriter(tmp_path / "raw", tmp_path / "state", clock) as writer:
+        events = [writer.append("telemetry", "sensor", i) for i in range(4)]
+    args = ["tail", "--store", str(tmp_path), "--max-events", "2", "--limit", "3"]
+    if follow:
+        args.append("--follow")
+        monkeypatch.setattr("rawseal.cli.time.sleep", lambda _: pytest.fail("unexpected idle poll"))
+    assert cli_main(args) == 0
+    captured = capsys.readouterr()
+    assert captured.out.encode() == b"".join(encode(event) for event in events[:3])
+    assert captured.err == ""
+
+
+def test_tail_follow_interrupts_cleanly_when_idle(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An idle follower waits for the configured interval and exits quietly on Ctrl-C."""
+    waits = []
+
+    def interrupt(seconds: float) -> None:
+        waits.append(seconds)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("rawseal.cli.time.sleep", interrupt)
+    args = ["tail", "--store", str(tmp_path), "--follow", "--poll-interval", "0.01", "--limit", "1"]
+    assert cli_main(args) == 0
+    assert waits == [0.01]
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_seal_reports_lock_contention(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], json_output: bool,
+) -> None:
+    """Lock failures use the requested output format and return a nonzero status."""
+    path = tmp_path / "raw" / SEALER_LOCK_NAME
+    args = ["seal", "--store", str(tmp_path)]
+    if json_output:
+        args.append("--json")
+    with single_instance(path):
+        assert cli_main(args) == 1
+    captured = capsys.readouterr()
+    message = f"another process holds {path}"
+    if json_output:
+        assert json.loads(captured.out) == {"sealed": [], "repaired": [], "errors": [message], "cpu_s": 0.0}
+        assert captured.err == ""
+    else:
+        assert captured.out == ""
+        assert captured.err == f"error: {message}\n"
+
+
+@pytest.mark.parametrize("args", [
+    ["cat", "--day", "2026-01-15", "--start", "0"],
+    ["cat", "--day", "2026-01-15", "--end", "1"],
+    ["cat", "--start", "not-a-time"],
+    ["cat", "--end", "not-a-time"],
+    ["tail", "--max-events", "0"],
+    ["tail", "--poll-interval", "-1"],
+    ["tail", "--start", "not-a-time"],
+])
+def test_cli_rejects_bad_read_arguments(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], args: list[str],
+) -> None:
+    """Invalid ranges, timestamps and polling arguments are usage errors."""
+    assert cli_main([*args, "--store", str(tmp_path)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error: ")
+
+
+def test_cat_zero_limit_emits_nothing(
+    tmp_path: Path, clock: FakeClock, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A zero limit succeeds without printing even a single stored event."""
+    with RawWriter(tmp_path / "raw", tmp_path / "state", clock) as writer:
+        writer.append("telemetry", "sensor", 1)
+    assert cli_main(["cat", "--store", str(tmp_path), "--limit", "0"]) == 0
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("operation", ["write", "flush"])
+def test_tail_broken_pipe_is_quiet(
+    tmp_path: Path, clock: FakeClock, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    """A closed downstream pipe is a clean stop whether writing or flushing."""
+    with RawWriter(tmp_path / "raw", tmp_path / "state", clock) as writer:
+        writer.append("telemetry", "sensor", 1)
+
+    attempted = False
+
+    def broken_pipe(*args: object) -> None:
+        nonlocal attempted
+        attempted = True
+        raise BrokenPipeError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.stdout.buffer, operation, broken_pipe)
+        assert cli_main(["tail", "--store", str(tmp_path)]) == 0
+    assert attempted
+    assert capsys.readouterr().err == ""
+
+
+def test_tail_reports_reader_oserror_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_reader(*args: object, **kwargs: object) -> None:
+        raise OSError("synthetic file read failure")
+
+    monkeypatch.setattr("rawseal.cli.TailReader", fail_reader)
+    assert cli_main(["tail", "--store", str(tmp_path)]) == 1
+    assert capsys.readouterr() == ("", "error: synthetic file read failure\n")
+
+
+def test_tail_rejects_zero_poll_interval_before_opening_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unexpected_reader(*args: object, **kwargs: object) -> None:
+        pytest.fail("invalid poll interval must be rejected before opening the reader")
+
+    monkeypatch.setattr("rawseal.cli.TailReader", unexpected_reader)
+    assert cli_main(["tail", "--store", str(tmp_path), "--follow", "--poll-interval", "0"]) == 2
+    assert capsys.readouterr() == ("", "error: --poll-interval must be positive\n")
+
+
+@pytest.mark.parametrize("level", [-131073, -999999, 23, 99])
+def test_seal_rejects_clamped_levels(level, tmp_path, capsys):
+    from rawseal.zst import seal_compressor
+
+    with pytest.raises(ValueError, match="level"):
+        seal_compressor(level)
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["seal", "--store", str(tmp_path), "--level", str(level)])
+    assert exc.value.code == 2
+    assert "-131072 to 22" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("level", [-131072, -1, 0, 3, 22])
+def test_seal_accepts_supported_levels(level, tmp_path):
+    from rawseal.zst import decompressor, seal_compressor
+
+    data = b"sample record"
+    compressed = seal_compressor(level, window_log=20).compress(data)
+    assert decompressor().decompress(compressed) == data
+    assert cli_main(["seal", "--store", str(tmp_path), "--level", str(level)]) == 0
