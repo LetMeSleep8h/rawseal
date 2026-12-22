@@ -35,6 +35,7 @@ from .fsutil import (
     open_regular,
     read_json,
     read_json_dict,
+    sha256_file,
     single_instance,
 )
 from .paths import (
@@ -390,6 +391,30 @@ def close_hour_file(part: Path, closed: Path) -> None:
     fsync_dir(closed.parent)
 
 
+def _same_file(path: Path, closed: Path) -> bool:
+    """Whether both names are one file. A sealer may remove ``closed`` at any moment."""
+    try:
+        return path.samefile(closed)
+    except FileNotFoundError:
+        return False
+
+
+def _is_sealed_copy(path: Path, fid: RawFileId, raw_dir: Path) -> bool:
+    """Whether ``path`` holds exactly the bytes that were sealed for its hour.
+
+    A crash between the link and the unlink in ``close_hour_file`` leaves both names. If a
+    sealer archives the closed one before the writer restarts, only the open name is left.
+    """
+    meta = read_json_dict(fid.seal_meta_path(raw_dir))
+    if (meta.get("content_sha256"), meta.get("content_bytes")) != sha256_file(path):
+        return False
+    try:
+        sealed = sha256_file(fid.sealed_path(raw_dir))
+    except FileNotFoundError:
+        return False
+    return (meta.get("zst_sha256"), meta.get("zst_bytes")) == sealed
+
+
 def recover_parts(
     raw_dir: Path,
     now_ms: int,
@@ -483,7 +508,9 @@ def recover_parts(
         elif fid.hour_key >= current and not closed.exists() and not sealed.exists():
             rec.action = "reopened"
             report.reopened.append(fid)
-        elif closed.exists() and path.samefile(closed):
+        elif _same_file(path, closed) or (
+            sealed.exists() and not closed.exists() and _is_sealed_copy(path, fid, raw_dir)
+        ):
             path.unlink()
             fsync_dir(path.parent)
             rec.action = "closed"

@@ -47,8 +47,8 @@ On startup, `recover_parts()` scans leftover `.jsonl.part` files:
 3. Each `.part` file is resolved deterministically:
    - `deleted-empty`: empty after truncation -> unlinked.
    - `reopened`: belongs to the current (or future) hour and no closed/sealed file exists -> reopened in `_files` so it will still close automatically when the hour ends, even if no new events arrive for that stream.
-   - `orphaned`: a closed or sealed file already exists for the same hour -> renamed to `.jsonl.part.orphan` for inspection.
-   - `closed`: belongs to a past hour -> `chmod 0444`, linked to `.jsonl` without overwriting, `.part` unlinked, and parent directory `fsync`'d.
+   - `orphaned`: a closed or sealed file with other content already exists for the same hour -> renamed to `.jsonl.part.orphan` for inspection.
+   - `closed`: belongs to a past hour -> `chmod 0444`, linked to `.jsonl` without overwriting, `.part` unlinked, and parent directory `fsync`'d. After a crash between the link and the unlink, the leftover `.part` name is only unlinked. If a sealer has archived the `.jsonl` in the meantime, this happens once the bytes of the `.part` file and of the archive match `seal.json`.
 
 ### 4. Durable flush horizon (`state/flushed.json`)
 
